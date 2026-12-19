@@ -1,0 +1,49 @@
+{
+  "params": [
+    9.493,
+    13.673,
+    14.038,
+    4.493,
+    1.915,
+    0.448,
+    6.029,
+    6.646,
+    10.191,
+    15.581,
+    1.736,
+    0.446,
+    1.834,
+    0.237,
+    2.136,
+    0.768,
+    1.789,
+    0.93,
+    1.036,
+    0.662,
+    -3.079,
+    0.333
+  ],
+  "family": [
+    "chess_char_1_18_a",
+    "chess_char_2_07_a",
+    "chess_char_2_08_a",
+    "chess_char_3_13_a",
+    "chess_char_3_14_a",
+    "chess_char_4_16_a",
+    "chess_char_4_25_a",
+    "chess_char_5_12_a",
+    "chess_char_5_13_a",
+    "chess_char_6_06_a"
+  ],
+  "rivals": [
+    "egirShip",
+    "iberiaShip",
+    "kazimierzShip",
+    "kjeragShip",
+    "lethaniaShip",
+    "sargonShip",
+    "ursusShip",
+    "victoriaShip",
+    "yanShip"
+  ]
+}

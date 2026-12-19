@@ -1,0 +1,122 @@
+[
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/backups.json",
+  "to": "data/backups.json",
+  "sha256": "5ff44ba3e6c16c180d8cbebfa8df563a3b88395750131ca8273b64d62a4f5c25"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/bands.json",
+  "to": "data/bands.json",
+  "sha256": "a56f5195e7bc9d589519ae081d7910f3ab3aad77fc839db8073beabf33347ad3"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/bonds.json",
+  "to": "data/bonds.json",
+  "sha256": "706ead12644efdccc0a84bc804891a172f3529a4f431895920a18186e9b0659b"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/bosses.json",
+  "to": "data/bosses.json",
+  "sha256": "de7fcc46666ba37fcb82b3e895cad66924bef4764cd553867e26c01755024f59"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/chess.json",
+  "to": "data/chess.json",
+  "sha256": "f776c37b16ee541e15f9ea45d10d0101d014e246e00ebf7e0500e516ccafd466"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/choices.json",
+  "to": "data/choices.json",
+  "sha256": "9d22ed016d670a64d0a0ec0757acbac5f1dc0d523ae59f6ec9d61ff2fe87e230"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/config.json",
+  "to": "data/config.json",
+  "sha256": "c3dd330d0cfc4985622e21547f798357451ddff0d2e732a33eaf20887848e6d0"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/effects.json",
+  "to": "data/effects.json",
+  "sha256": "ec21491448a8f5857e5c7bb60ae0cfe4b5e6b77181bad3f5a4d1a34d3d210102"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/enemies.json",
+  "to": "data/enemies.json",
+  "sha256": "b09146161fa8d623c4be68c94dacb28b2ac618ef62cd850b39b3be15220e9024"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/factions.json",
+  "to": "data/factions.json",
+  "sha256": "4078ff1a5d0e3460bd5ba36d1aae3074950773e60be5812fae55277f22ac5645"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/garrisons.json",
+  "to": "data/garrisons.json",
+  "sha256": "d5fd7bc0fa506141444617cafbeb80dc25b805f378f04351d667ca070860227f"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/items.json",
+  "to": "data/items.json",
+  "sha256": "eeffb455924f2972d30501b86fe99e66d48036c72f8e29746f3660c43991e9ad"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/stages.json",
+  "to": "data/stages.json",
+  "sha256": "9d4e6135d392155dd3d95594e7f9e6a424a001583b833561b27f6ad24c147435"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/tokens.json",
+  "to": "data/tokens.json",
+  "sha256": "35c2d6e36c5b5dd98a755e99db10ed84db21a292eac29da7cce04c8aeee035fa"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/tuning.json",
+  "to": "data/tuning.json",
+  "sha256": "931253292844e51327e5273197dc03fb425bc966b65cb496f1f55f26832da3fd"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/sganggs/Stronghold-Protocol/41776f6cc7b644a809ea5133502fdd92b9baf5cc/data/versions/act3autochess-v3_1_1/waves.json",
+  "to": "data/waves.json",
+  "sha256": "183868a348fb1d8bcf96d316ac26ffc88b532db10a3a158f5361a11667e8430a"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/full/enemy_buffs_single20.json",
+  "to": "enemy_buffs_single20.json",
+  "sha256": "c51b41b17d57e6c3e728f0c295415ac7ff3e433edf51f3ae5915b80d0199be1d"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/versions/v3_1_1/cycle_dps2.json",
+  "to": "econ/versions/v3_1_1/cycle_dps2.json",
+  "sha256": "b76fa6364b5332274355510998608b74a150ab8c796052e214324113a71e0e80"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/versions/v3_1_1/zones.json",
+  "to": "econ/versions/v3_1_1/zones.json",
+  "sha256": "8b95a1a9f0f460ef738da60925dfb42deedb7a5fae48b56dbdb5f6702c81e637"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/versions/v3_1_1/rates.json",
+  "to": "econ/versions/v3_1_1/rates.json",
+  "sha256": "265d855e0767b422ccf273552aa5092b2d81e0c3fbd28821bf00eb5161175fab"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/versions/v3_1_1/rates_user.json",
+  "to": "econ/versions/v3_1_1/rates_user.json",
+  "sha256": "19aca24b068396b3be5b3cf8bd6702a88fe4cc12b7e9f35bab2d4561ae1e43c2"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/versions/v3_1_1/rates_skillref.json",
+  "to": "econ/versions/v3_1_1/rates_skillref.json",
+  "sha256": "ddefdfea337baefb02b18e5d05308c0a70c960f52a2beadfce5d904d3bf7c63c"
+ },
+ {
+  "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/versions/v3_1_1/full/vocab.json",
+  "to": "econ/versions/v3_1_1/full/vocab.json",
+  "sha256": "ce87e41ddfaeb39729cf972c4d293b4b73d4248c85b316d6c35b4fade92a0b16"
+ },
+ {
+  "url": "https://github.com/Archettto/alpha-ark/releases/download/v0.3.0/placement-v0.1.0.genrs",
+  "to": "placement-v0.1.0.genrs",
+  "sha256": "5f449997f31c390c1328ca00ab5b4b262f62efa0a02b05f505e9ab26c34a1c7b"
+ }
+]

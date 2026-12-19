@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.json -text
+*.gz binary
+*.bin binary
+engine/vendor/** linguist-vendored

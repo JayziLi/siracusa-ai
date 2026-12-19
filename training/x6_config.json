@@ -1,0 +1,79 @@
+{
+ "flat": 0,
+ "vf": 0.5,
+ "total": 1125376,
+ "init": "scale/kick/P4/student.pt",
+ "engine": "rust_gain/engine_v5/ops15_env.dll",
+ "ent": 0.001,
+ "lr": 3.6768000000000004e-05,
+ "ahead": true,
+ "epochs": 2,
+ "means": [
+  0.98,
+  4.0
+ ],
+ "target": "gae",
+ "evalgames": 4096,
+ "mb": 2048,
+ "refresh": 50,
+ "kl": 0.002,
+ "note": "X6（D56）：X5 的起点（X4 第 350 轮，不带自选），只把迅捷的奖励留下 30% 不再撤；投资人的不留。",
+ "blind": true,
+ "games": 1024,
+ "lam": 0.95,
+ "reward": {
+  "kind": "lead",
+  "dash": {
+   "start": -101,
+   "full": 300,
+   "gone": 400,
+   "parts": [
+    0.1,
+    0.1,
+    0.4,
+    0.3,
+    0.3
+   ],
+   "keep": 0.3
+  },
+  "ship": {
+   "start": -101,
+   "full": 300,
+   "gone": 400,
+   "since": 9,
+   "last": 14,
+   "pay": 0.06
+  }
+ },
+ "tlam": 0.98,
+ "known": "core",
+ "temp": 1,
+ "threads": 192,
+ "warm": 4,
+ "backend": "cuda 62dd1e7f 81c9ed8c",
+ "calibrate": true,
+ "last": 0.04351610095735422,
+ "seed0": 5033984,
+ "weigh": [
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  0.5
+ ],
+ "every": 51200,
+ "opt": "scale/kick/X2_r101/state.pt",
+ "until": 0,
+ "front": "14",
+ "diy": "none"
+}
