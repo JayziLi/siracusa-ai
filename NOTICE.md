@@ -11,6 +11,7 @@
 | `model/`、`evidence/` | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) |
 | `data/`、`live/config/`，以及两个准备脚本下载的游戏数据、数值表和图标 | 由游戏数据生成或取自游戏，不适用以上任何许可，版权归原权利人 |
 | `live/` 里的 `ui_marks.json`、`squad_zero.png`、`submitting.png`、`digit_templates.npz` | 认界面用的小块模板，取自游戏画面，版权归原权利人 |
+| `docs/images/demo.gif` | 游戏画面录像，仅作说明用，画面版权归原权利人 |
 
 ## 来源和改动
 

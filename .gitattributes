@@ -10,3 +10,4 @@ engine/vendor/** linguist-vendored
 *.genrs binary
 *.npz binary
 *.png binary
+*.gif binary
