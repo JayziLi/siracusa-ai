@@ -1,0 +1,6 @@
+numpy
+opencv-python
+psutil
+requests
+torch
+mss

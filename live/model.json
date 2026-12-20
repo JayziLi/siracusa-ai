@@ -1,0 +1,12 @@
+{
+ "name": "X17 · 叙拉古",
+ "checkpoint": "../model/siracusa-x17.pt",
+ "front": "14",
+ "blind": true,
+ "diy": "none",
+ "places": {
+  "normal": "../model/placement/gen3.pt",
+  "lead": "../model/placement/lead2.pt",
+  "told": "../model/placement/told1.pt"
+ }
+}

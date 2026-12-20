@@ -20,6 +20,11 @@ def data_way(bonds):
     return data.way(bonds)
 
 
+def data_mix(bonds):
+    import data
+    return data.mix(bonds)
+
+
 def data_dash(bonds):
     import data
     return data.dash(bonds)
@@ -41,7 +46,7 @@ def condense(z):
         if x['r'] == 15:        # as the team goes into the core fight, for the question what wins against which core
             at[15].update(start=x['funds'], acts=x.get('acts'), where=[b[1:3] for b in x['board']], items=[b[3] for b in x['board']])
     path = [[x['r'], *data_way(x['bonds'])] for x in z['roundLog'] if 'bonds' in x]
-    return dict(way=path, dash=[[x['r'], *data_dash(x['bonds'])] for x in z['roundLog'] if 'bonds' in x], seed=z['seed'], hidden=bool(z['hiddenCore']), main=primary(z), main15=primary(z, 15), cleared=bool(z['cleared']), rounds=z['rounds'], boss=z['boss'],
+    return dict(way=path, dash=[[x['r'], *data_dash(x['bonds'])] for x in z['roundLog'] if 'bonds' in x], mix=[[x['r'], *data_mix(x['bonds'])] for x in z['roundLog'] if 'bonds' in x], seed=z['seed'], hidden=bool(z['hiddenCore']), main=primary(z), main15=primary(z, 15), cleared=bool(z['cleared']), rounds=z['rounds'], boss=z['boss'],
                 core=z['hiddenBoss'], share=z.get('bossShare'), time=z.get('hiddenTime'), hp=z['hp'], off=z['off'], steps=z['decisions'], past=z.get('unitRows') or [], at=at,
                 refreshes=z['stats']['refreshes'], merges=z['stats']['merges'], gain=[[x['r'], e['target']] for x in z['roundLog'] for e in x.get('gain') or [] if e.get('used') and e.get('target')])
 

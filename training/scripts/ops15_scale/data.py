@@ -2,7 +2,7 @@
 
 rust_env.unpack turns every game into float32 / int64 rows (5.8 MB a game); here a game stays i16 / f16 (about 2.6 MB) and
 goes to the card in one piece, so that a thousand games of a round fit there and no minibatch is put together in Python."""
-import sys, types
+import contextlib, sys, types
 from pathlib import Path
 import numpy as np
 import torch
@@ -56,9 +56,32 @@ def unpack(h, b, z):
     return Flat(tn=tn, kn=kn, rnd=rnd, act=act, lp=lp, value=value, bias=bias, ti=ti, tf=tf, ca=cand, cd=cd, cn=cn, cact=ca, clp=cl, crnd=cr, copen=op, cx=cx), commands
 
 
+class Ear:
+    """The arena as the thread that takes its answers in sees it: that thread waits for the lock a moment only. The one that sends holds
+    the lock while it writes to the engine; with the answers' pipe full, the engine reads nothing more and all three waited for each
+    other for good (X8, 19 December, round 315). What the lock guards there is one dict.pop, whole by itself."""
+    def __init__(self, arena):
+        self.__dict__['arena'] = arena
+
+    def __getattr__(self, k):
+        return self.moment() if k == 'lock' else getattr(self.arena, k)
+
+    def __setattr__(self, k, v):
+        setattr(self.arena, k, v)
+
+    @contextlib.contextmanager
+    def moment(self):
+        got = self.arena.lock.acquire(timeout=.05)
+        try:
+            yield
+        finally:
+            if got:
+                self.arena.lock.release()
+
 class FlatArena(RustArena):
     """RustArena whose training games come as Flat. Only the decoding differs; its module is left as it is."""
-    listen = types.FunctionType(RustArena.listen.__code__, {**vars(rust_env), 'unpack': unpack}, 'listen')
+    def listen(self):
+        types.FunctionType(RustArena.listen.__code__, {**vars(rust_env), 'unpack': unpack}, 'listen')(Ear(self))
 
     def __init__(self, folder, rehearse='', exe=None, extra=None, **more):
         self.exe = Path(exe) if exe else REHEARSING if rehearse else rust_env.ENGINE
@@ -233,7 +256,12 @@ def brief(z):
                 past=z.get('unitRows') or [], reh={x['r']: shown(x['rehearsal']) for x in z['roundLog'] if x.get('rehearsal')}, top=max(act, key=act.get, default=None), rival=max([v for k, v in act.items() if k in MAINS and k != gp.MAIN], default=0),
                 over=max([v for k, v in act.items() if k != gp.MAIN], default=0), six=s[1] >= 2 and bool(s[3]), act15=bool(r15 and r15['bonds'].get(gp.MAIN, [0]*4)[3]),
                 curve=[[x['r'], *(x['bonds'].get(gp.MAIN, [0]*4)[i] for i in (0, 2, 3))] for x in z['roundLog'] if 'bonds' in x],
-                way=[(x['r'], *way(x['bonds'])) for x in z['roundLog'] if 'bonds' in x], dash=[(x['r'], *dash(x['bonds'])) for x in z['roundLog'] if 'bonds' in x])
+                way=[(x['r'], *way(x['bonds'])) for x in z['roundLog'] if 'bonds' in x], dash=[(x['r'], *dash(x['bonds'])) for x in z['roundLog'] if 'bonds' in x], mix=[(x['r'], *mix(x['bonds'])) for x in z['roundLog'] if 'bonds' in x])
+
+
+def mix(bonds):
+    """A round's (different operators on the field, layers, whether it is active) of 精准 and then of 奥术"""
+    return tuple(x for b in ('preciShip', 'arcaneShip') for v in [bonds.get(b, [0]*4)] for x in (v[0], v[2], bool(v[3])))
 
 
 def dash(bonds):
@@ -434,6 +462,14 @@ DASH = dict(start=0, full=100, gone=150, parts=(.05, .05, .2, .3))
 SHIP = dict(start=0, full=150, gone=250, since=9, last=14, pay=.06)
 
 
+# D68, the user: the model is to choose between 精准, 奥术 and 迅捷 by the bans and the cards that it gets, and opening more of them is never to pay
+# less. Each is paid by itself, all alike: half of `pay` for being active with layers, half for the layers, all of that at 10 a round from R4 on.
+# From R10 on only under six of a Siracusa strictly the highest. With a calendar like DASH's the whole part shrinks alike, however many are open.
+# D69: `won` more for each that was active with layers at R14, only in a game that keeps the whole standard (sixes): opening more pays the most
+# where the core is beaten.
+MIX = dict(since=6, last=15, pay=.036, won=0., start=0, full=10**9, gone=2*10**9)
+
+
 def chance(layers):
     """迅捷's chance to give skill points back (20% and 0.35% a layer)."""
     return min(1., .2+.0035*layers)
@@ -445,6 +481,9 @@ def faded(w, round):
     if w.get('ship'):
         d, k = left_of({**SHIP, **w['ship']}, round)
         w = dict(w, ship=dict(d, pay=d['pay']*k))
+    if w.get('mix') is not None:
+        d, k = left_of({**MIX, **w['mix']}, round)
+        w = dict(w, mix=dict(d, pay=d['pay']*k, won=d['won']*k))
     if not w.get('dash'):
         return w
     d, k = left_of({**DASH, **w['dash']}, round)
@@ -464,6 +503,41 @@ def ships(g, w):
         if s['since'] <= r <= s['last'] and v[5] and r in form and form[r][3] and (r < 10 or form[r][1] >= 2 and form[r][2] > form[r][4]):
             out[r] = s['pay']
     return out
+
+
+def mixes(g, w):
+    """What D68's part pays at the end of every round, [0] to [15]."""
+    out, s, form, swift = np.zeros(16), {**MIX, **w['mix']}, {v[0]: v for v in g['way']}, {v[0]: v for v in g['dash']}
+    for r, *v in g['mix']:
+        if s['since'] <= r <= s['last'] and (r < 10 or r in form and form[r][1] >= 2 and form[r][3] and form[r][2] > form[r][4]):
+            three = ((v[1], v[2]), (v[4], v[5]), (swift[r][2], swift[r][3]))        # (layers, active)
+            out[r] = s['pay']*sum(.5+.5*min(1., n/(10*(r-4))) for n, on in three if on and n > 0)
+    if s['won'] and sixes(g):
+        out[15] += s['won']*len(open_at(g))
+    return out
+
+
+def open_at(g, r=14):
+    """Which of 精准, 奥术 and 迅捷 are active with layers at the end of round r: 'p', 'a', 's' together, None for a game without that round."""
+    m, d = (next((v for v in g[k] if v[0] == r), None) for k in ('mix', 'dash'))
+    return None if m is None or d is None else ''.join(k for k, n, on in (('p', m[2], m[3]), ('a', m[5], m[6]), ('s', d[2], d[3])) if on and n > 0)
+
+
+def opened(z, w):
+    """For the log of a run with D68's part: the games that reached R14, those of them with 精准, 奥术, 迅捷, with two or more; [games, wins] of each
+    way of playing; all games with 投资人 active at R12; the part's mean pay a game; [fights, wins] of each core."""
+    late, kinds, cores = [(v, g) for v, g in ((open_at(g), g) for g in z) if v is not None], {}, {}
+    for v, g in late:
+        k = kinds.setdefault(v or '-', [0, 0])
+        k[0] += 1
+        k[1] += steady(g)
+    for g in z:
+        if g['reached']:
+            k = cores.setdefault(str(g['core']), [0, 0])
+            k[0] += 1
+            k[1] += bool(g['hidden'])
+    return dict(late=len(late), p=sum('p' in v for v, _ in late), a=sum('a' in v for v, _ in late), s=sum('s' in v for v, _ in late), many=sum(len(v) > 1 for v, _ in late), kinds=kinds,
+                invest12=sum(v[0] == 12 and bool(v[5]) for g in z for v in g['dash']), pay=round(float(np.mean([mixes(g, w).sum() for g in z])), 4), cores=cores)
 
 
 def dashes(g, w):
@@ -573,6 +647,8 @@ def steps(g, w):
             out[r] += w['main']*x/(16-w['since'])
         if w.get('dash'):
             out = out+dashes(g, w)
+        if w.get('mix') is not None:
+            out = out+mixes(g, w)
         return out+ships(g, w) if w.get('ship') else out
     for r, members, layers, _ in g['curve']:
         has = w['layers']*min(1., layers/w['layersFull'])+w['members']*min(6, members)/6
@@ -580,12 +656,13 @@ def steps(g, w):
     return out
 
 
-def gae(b, ret, lam, swap=None, across=None, value=None, pay=None, by=None):
+def gae(b, ret, lam, swap=None, across=None, value=None, pay=None, by=None, cut=None):
     """Raw advantages (γ = 1, the return comes at the end) of all decisions. `lam`: the decay from decision to decision, or, with
     `across`, that inside a round, `across` then being the one from each round to the next. `swap`: per game a value to take for
     its first R15 decision when it is the successor of the decision before (nan: none). `value`: the critic's, if not the engine's.
     `pay`: per game what comes in after its last decision before R15. `by`: per game and round what comes in after the round's last
-    decision, or after the last one before it if the round had none (steps)."""
+    decision, or after the last one before it if the round had none (steps). `cut`: decisions (a mask) that the policy did not take itself
+    (Config.tries): those before them hear what their position was worth, not what came of them."""
     n, m = len(b.steps), int(b.steps.max())
     col = np.arange(b.n)-b.first[b.game]
     v = np.zeros((n, m+1))
@@ -616,6 +693,9 @@ def gae(b, ret, lam, swap=None, across=None, value=None, pay=None, by=None):
         rnd[b.game, col] = b.rnd
         gap = np.maximum(rnd[:, 1:]-rnd[:, :-1], 0)
         decay[gap > 0] = float(across)**gap[gap > 0]
+    if cut is not None:
+        i = np.flatnonzero(cut & (col > 0))
+        decay[b.game[i], col[i]-1] = 0.
     a, run = np.zeros((n, m)), np.zeros(n)
     for j in range(m-1, -1, -1):
         run = d[:, j]+decay[:, j]*run

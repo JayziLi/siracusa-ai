@@ -1,0 +1,1574 @@
+diff --git a/server/match/bot.js b/server/match/bot.js
+index d5e8b8a..87ae1e0 100644
+--- a/server/match/bot.js
++++ b/server/match/bot.js
+@@ -92,6 +92,8 @@
+ import { botBondUnavailable } from './botBondGroups.js';
+ import { advisorPlan, planOf, planMain, planSells, planItemWanted, planEquips, planContains, planUnitWeight, planPlacementWeight,
+   planBuyTarget } from './aiPlan.js';
++// (browser build: the opening table also carries the small-covenant switches, see refreshSmallCfg)
++const focusTable = () => null; // training simulator: switches from the environment only
+ import { planProtected } from './aiEconomy.js';
+ import { createPrepSteps } from './botPrep.js';
+ import { refineFormationSteps } from './botFormationCandidates.js';
+@@ -113,6 +115,9 @@ import { HOVER_KEYS } from '../sim/content/enemies.js';
+ import { SELF_BOUND, PLUS_STRIKE, REGULATION_SELF_BOUND } from '../sim/content/bosses.js';
+ import { bodyKeys, normHitArea } from '../sim/body.js';
+ import { attackRangeGrid, loadoutRecord, resolveRecordLoadout } from '../../shared/loadoutRecord.js';
++import { placeFight } from './gaiPlaceFeat.js';
++import { loadNet, scorer, propose } from './gaiPlaceNet.js';
++import { buildBattleSpec } from '../sim/spec.js';
+ import { cultivateMul } from '../../shared/potential.js';
+ import { morphSlotPolicy, ruleOption } from '../../shared/plugins/rules.js';
+ import { chessIsDiy, itemForbidsDiy } from '../../shared/itemRules.js';
+@@ -1106,6 +1111,122 @@ export function engineFor(m, c, bond) {
+   return yes;
+ }
+ 
++/**
++ * sp-gym v2d (local, GarrisonAI; off unless SP_SMALL_TIER / SP_SMALL_ENGINE are set, so the lineups of before stay as
++ * they were). The additional 盟约 of the seat's plan (aiPlan bonds that are no core: 精准 / 灵巧 / 奥术 …) in the lineup
++ * score: an active one counts SMALL_TIER per tier and as much again by its layers (full at 100), on top of the 9 per
++ * tier every additional 盟约 has. Measured in the battle engine (scripts/bond_dps.mjs): 100 layers of a damage 盟约 next
++ * to the main multiply a carry's damage by more than the main's second tier, and its ATK bonus adds to the main's while
++ * attack speed and the 奥术 extra hit multiply with it. Before the Final Assault a fielded piece whose 特质 stacks an
++ * active one counts SMALL_ENGINE (layers go to activated 盟约 only). chooseLineup seeds one more climb from a lineup
++ * that holds their members (smallSeed): two members of a 盟约 the main has none of are two swaps apart.
++ */
++let SMALL_TIER = 0, SMALL_ENGINE = 0;
++/**
++ * sp-gym v2d-2 (off unless set). SP_SMALL_TOP: a planned additional 盟约 at its HIGHEST tier counts this much more, times
++ * the share of the field's dealers that tier reaches (smallReach). Measured with whole fields in the battle engine
++ * (scripts/team_dps.mjs): 奥术 at 3 members cuts the RES for every arts dealer (a 莱塔尼亚 field deals x1.48 with one more
++ * operator and 20 layers), 精准 at 3 gives its ATK to every ranged operator, while 2 members serve those two alone.
++ * SP_SMALL_REHEARSE: at the leader's and the hidden core's round, lineups with these 盟约 pushed to their highest
++ * reachable tiers (the score's weights raised by SMALL_PUSH) join the rehearsed candidates (faDamageLineups): which
++ * seats to give up for them is the battle's call (a low-tier operator may carry the field's DEF cut), not the score's.
++ */
++let SMALL_TOP = 0, SMALL_REHEARSE = 0;
++/**
++ * 2026-12-09 (GarrisonAI, off unless SP_FOCUS_CAP is set): a probe of the user's 「莱塔尼亚一般带 3 个就好」. The lineup
++ * score counts deployed main members only up to this many (FOCUS_MEMBER each; else up to the main's top threshold) and
++ * drops the main's CORE_TOP_TIER bonus, so seats past the first threshold go to whatever scores best (planned additional
++ * 盟约 first). The final rehearsal still tries the candidates in battle.
++ */
++const FOCUS_CAP = Math.max(0, Number(process.env.SP_FOCUS_CAP) || 0);
++/**
++ * Browser build (GarrisonAI): the four switches come from the environment or, without it, from the opening
++ * table's "env" (data/garrison_rl_focus.json, botGarrisonRLOpening.js — scripts/export_focus.py writes it from the
++ * evaluation setting the served checkpoint was measured with), read again at most every 2 s: a new table needs no
++ * restart of the game server. They count only for a seat the garrison-rl strategy plays (planSmalls): every other bot
++ * keeps the lineups of before.
++ */
++let smallCfgAt = -Infinity;
++function refreshSmallCfg() {
++  const now = Date.now();
++  if (now - smallCfgAt < 2000) return;
++  smallCfgAt = now;
++  const env = focusTable()?.env || {};
++  const num = (k) => Math.max(0, Number(process.env[k] ?? env[k]) || 0);
++  SMALL_TIER = num('SP_SMALL_TIER'); SMALL_ENGINE = num('SP_SMALL_ENGINE'); SMALL_TOP = num('SP_SMALL_TOP'); SMALL_REHEARSE = num('SP_SMALL_REHEARSE');
++}
++const SMALL_PUSH = 40;
++const NO_SMALLS = Object.freeze([]);
++/** The share of a lineup's dealers the highest tier of an additional 盟约 reaches: 奥术 — the arts dealers (the RES cut
++ *  sits on the enemies), 精准 — the ranged ones, any other — everyone. Never under 0.25. */
++function smallReach(m, ps, set, id) {
++  if (id !== 'arcaneShip' && id !== 'preciShip') return 1;
++  let n = 0, hit = 0;
++  for (const p of set) {
++    const c = chessRec(m, p.id, ps);
++    if (!c || c.attackKind === 'none' || isHealer(c)) continue;
++    n++;
++    if (id === 'arcaneShip' ? c.dmgType === 'arts' : c.position === 'RANGED') hit++;
++  }
++  return n ? Math.max(0.25, hit / n) : 0.25;
++}
++function planSmalls(m, ps) {
++  refreshSmallCfg();
++  if (!(SMALL_TIER > 0 || SMALL_ENGINE > 0 || SMALL_TOP > 0 || SMALL_REHEARSE > 0) || !ps) return NO_SMALLS;
++  const plan = planOf(m, ps), hit = ps._spSmalls;
++  if (hit && hit.plan === plan) return hit.ids;
++  const gd = ps.gd || m.gd;
++  const ids = (plan.bonds || []).map((b) => b.id).filter((id) => gd.bond(id) && !gd.bond(id).isCore && !botBondUnavailable(m, id));
++  ps._spSmalls = { plan, ids };
++  return ids;
++}
++/**
++ * A lineup that fields the plan's additional 盟约: from `set`, for each of them in the plan's order, its best owned
++ * members come in for the least valued pieces that belong to neither the focus nor one of these 盟约 — up to the
++ * highest threshold the owned members reach. null: nothing to change.
++ */
++function smallSeed(m, ps, ctx, set0, order, value) {
++  const smalls = planSmalls(m, ps);
++  if (!smalls.length) return null;
++  const gd = ps?.gd || m.gd;
++  const bondsOf = (p) => chessRec(m, p.id, ps)?.bonds || [];
++  const set = set0.slice();
++  const inSet = new Set(set.map((p) => p.uid));
++  let changed = false;
++  // v2d-2: a focus member more than its highest threshold needs may go too (a field of 7-8 members keeps the tier with 6)
++  const focusTh = gd.bond(ctx.focus)?.thresholds;
++  const focusTop = (SMALL_TOP > 0 || ctx.smallPush > 0) && Array.isArray(focusTh) && focusTh.length ? focusTh[focusTh.length - 1] : 0;
++  for (const id of smalls) {
++    const th = gd.bond(id)?.thresholds;
++    if (!Array.isArray(th) || !th.length) continue;
++    const have = new Set(set.filter((p) => bondsOf(p).includes(id)).map((p) => gd.baseIdOf(p.id)));
++    const more = [];
++    for (const p of order) {
++      const base = gd.baseIdOf(p.id);
++      if (inSet.has(p.uid) || have.has(base) || more.some((q) => gd.baseIdOf(q.id) === base) || !bondsOf(p).includes(id)) continue;
++      more.push(p);
++    }
++    const t = th.filter((x) => x <= have.size + more.length).pop();
++    if (!t || t <= have.size) continue;
++    for (const p of more.slice(0, t - have.size)) {
++      // the least valued piece that is no member of the focus or of a planned additional 盟约
++      const spare = focusTop > 0 && new Set(set.filter((q) => bondsOf(q).includes(ctx.focus)).map((q) => gd.baseIdOf(q.id))).size > focusTop;
++      let out = -1;
++      for (let i = 0; i < set.length; i++) {
++        const b = bondsOf(set[i]);
++        if (smalls.some((s) => b.includes(s)) || (b.includes(ctx.focus) && !spare)) continue;
++        if (out < 0 || (value.get(set[i].uid) || 0) < (value.get(set[out].uid) || 0)) out = i;
++      }
++      if (out < 0) break;
++      inSet.delete(set[out].uid);
++      set[out] = p;
++      inSet.add(p.uid);
++      changed = true;
++    }
++  }
++  return changed ? set : null;
++}
++
+ /** Stand-alone value of an owned piece (no bond context): power, items, role fit, layer engines. */
+ function unitBase(m, piece, ctx) {
+   const c = chessRec(m, piece.id, ctx.ps);
+@@ -1144,6 +1265,7 @@ function lineupScore(m, ps, set, ctx, handSlots = countFree(ps.hand)) {
+   const withdrawn = [...ps.board.values()].filter((p) => p.kind === 'chess' && !inSet.has(p.uid)).slice(0, handSlots);
+   const hand = [...ps.hand.filter((p) => p && !inSet.has(p.uid)), ...withdrawn];
+   const bonds = computeBonds(gd, { board, hand, layers: ps.layers, bondCountBonus: ps.bondCountBonus });
++  const smalls = planSmalls(m, ps);   // sp-gym v2d (empty unless SP_SMALL_TIER / SP_SMALL_ENGINE)
+   let v = 0;
+   for (const p of set) v += unitBase(m, p, ctx);
+   for (const [id, b] of Object.entries(bonds)) {
+@@ -1151,12 +1273,22 @@ function lineupScore(m, ps, set, ctx, handSlots = countFree(ps.hand)) {
+     if (id === ctx.focus) {
+       const bond = gd.bond(id);
+       const top = bond && Array.isArray(bond.thresholds) && bond.thresholds.length ? bond.thresholds[bond.thresholds.length - 1] : 3;
+-      v += FOCUS_MEMBER * Math.min(b.count || 0, top);
++      v += FOCUS_MEMBER * Math.min(b.count || 0, FOCUS_CAP > 0 ? Math.min(top, FOCUS_CAP) : top);
+     }
+     if (!b.tier) continue;
+     const bond = gd.bond(id);
+     const w = bond && bond.isCore ? 14 : 9;
+-    v += b.tier * w + Math.min(12, (b.layers || 0) * 0.1) + (id === ctx.focus ? 6 : 0) + (bond?.isCore && b.tier >= 2 ? CORE_TOP_TIER : 0);
++    // SP_FOCUS_CAP: the main's top-tier bonus is off too (its second tier still counts w like any tier)
++    v += b.tier * w + Math.min(12, (b.layers || 0) * 0.1) + (id === ctx.focus ? 6 : 0) + (bond?.isCore && b.tier >= 2 && !(FOCUS_CAP > 0 && id === ctx.focus) ? CORE_TOP_TIER : 0);
++    if (smalls.length && smalls.includes(id)) {
++      const push = ctx.smallPush || 0;
++      v += (SMALL_TIER + push) * (b.tier + Math.min(1, (b.layers || 0) / 100));
++      if (SMALL_ENGINE > 0 && m.round < m.gd.bossRound) for (const p of set) if (engineFor(m, chessRec(m, p.id, ps), id)) v += SMALL_ENGINE;
++      // v2d-2: the highest tier of a two-tier one, by the share of the dealers it reaches
++      if ((SMALL_TOP > 0 || push > 0) && Array.isArray(bond?.thresholds) && bond.thresholds.length > 1 && b.tier >= bond.thresholds.length) {
++        v += (SMALL_TOP + 2 * push) * smallReach(m, ps, set, id);
++      }
++    }
+     // §37.43 [ASSUMED]: the top tier of a core bond whose top threshold exceeds the deploy cap (炎 9: two 炎佑, ×1.5 attack,
+     // −90 % damage taken) is worth more than one more tier
+     if (bond?.isCore && Array.isArray(bond.thresholds) && b.tier === bond.thresholds.length && bond.thresholds[bond.thresholds.length - 1] > ps.deployCap) v += TOP_ABOVE_CAP;
+@@ -1171,6 +1303,9 @@ function lineupScore(m, ps, set, ctx, handSlots = countFree(ps.hand)) {
+   if (ctx.fly > 0 && ctx.roles.antiAir > 0 && air === 0) v -= 12;
+   v -= Math.max(0, healers - 2) * 10;
+   if (m.round >= HEAL_FROM && m.isSolo && !damage) v += Math.min(healers, 1) * HEAL_FIRST + (healers >= 2 && m.round >= 9 ? HEAL_SECOND : 0);
++  // GarrisonAI sp-gym-u SP_LINEUP_DPS (2026-12-09): + W x the set's damage potential under the 盟约 it lights (the gym's
++  // fieldPotential), so a 精准 / 奥术 member bought for damage is fielded. Only a seat with the hook; nothing else changes.
++  if (ps?._spLineupDps) { try { v += ps._spLineupDps(set, bonds); } catch { /* no damage term */ } }
+   return v;
+ }
+ 
+@@ -1181,11 +1316,16 @@ function lineupScore(m, ps, set, ctx, handSlots = countFree(ps.hand)) {
+  * climb wins.
+  */
+ function chooseLineup(m, ps, ctx) {
++  refreshSmallCfg();
+   const gd = ps?.gd || m.gd;
+-  const all = ps.allChess();
++  // GarrisonAI sp-gym-u SP_MODEL_LINEUP (2026-12-09, the user: 上阵交给模型决策): ps._spPins (uid -> 1 must be fielded,
++  // -1 must not) are the policy's wishes; this choice fills the seats they leave. A benched one is no candidate, a
++  // fielded one leads every start and no climb takes it out (climbLineup). No wishes: exactly as before.
++  const pins = spPins(ps);
++  const all = pins ? ps.allChess().filter((p) => pins.get(p.uid) !== -1) : ps.allChess();
+   const cap = Math.min(ps.deployCap, all.length);
+   const value = new Map(all.map((p) => [p.uid, pieceValue(m, ps, p, ctx)]));
+-  const seed = all.slice().sort((a, b) => value.get(b.uid) - value.get(a.uid) || a.uid - b.uid);
++  const seed = all.slice().sort((a, b) => (pins ? Number(pins.get(b.uid) === 1) - Number(pins.get(a.uid) === 1) : 0) || value.get(b.uid) - value.get(a.uid) || a.uid - b.uid);
+   let best = climbLineup(m, ps, ctx, seed.slice(0, cap), seed.slice(cap));
+   for (const id of gd.bondIds) {
+     const bond = gd.bond(id);
+@@ -1219,12 +1359,60 @@ function chooseLineup(m, ps, ctx) {
+     const run = climbLineup(m, ps, ctx, start, seed.filter((p) => !used.has(p.uid)));
+     if (run.score > best.score + 0.5) best = run;
+   }
++  // sp-gym v2d: one more climb from the best lineup with the plan's additional 盟约 fielded (smallSeed)
++  if (SMALL_TIER > 0 || SMALL_TOP > 0 || ctx.smallPush > 0) {
++    const start = smallSeed(m, ps, ctx, best.set, seed, value);
++    if (start) {
++      const used = new Set(start.map((p) => p.uid));
++      const run = climbLineup(m, ps, ctx, start, seed.filter((p) => !used.has(p.uid)));
++      if (run.score > best.score + 0.5) best = run;
++    }
++  }
+   return best;
+ }
+ 
++/** GarrisonAI SP_MODEL_LINEUP: the policy's lineup wishes of a seat (uid -> 1 | -1), null without any. */
++function spPins(ps) {
++  const pins = ps?._spPins;
++  return pins instanceof Map && pins.size ? pins : null;
++}
++/** GarrisonAI SP_MODEL_LINEUP (the gym's preview and features): the lineup as it would be chosen now, and the 盟约 a set lights. */
++export function _spLineup(m, ps) {
++  return chooseLineup(m, ps, context(m, ps));
++}
++export function _spSetBonds(m, ps, set) {
++  const gd = ps?.gd || m.gd;
++  const board = new Map();
++  set.forEach((p, i) => board.set(`x${i}`, p));
++  const inSet = new Set(set.map((p) => p.uid));
++  const withdrawn = [...ps.board.values()].filter((p) => p.kind === 'chess' && !inSet.has(p.uid)).slice(0, countFree(ps.hand));
++  const hand = [...ps.hand.filter((p) => p && !inSet.has(p.uid)), ...withdrawn];
++  return computeBonds(gd, { board, hand, layers: ps.layers, bondCountBonus: ps.bondCountBonus });
++}
++
+ function climbLineup(m, ps, ctx, set0, bench0) {
+   let set = set0.slice();
+   let bench = bench0.slice();
++  // GarrisonAI SP_MODEL_LINEUP: a wished-in piece a start left on the bench comes in for the last unwished one; a
++  // wished-out piece a start carries (smallSeed works from an older set) goes
++  const pins = spPins(ps);
++  if (pins) {
++    const dropped = set.filter((p) => pins.get(p.uid) === -1);
++    if (dropped.length) set = set.filter((p) => pins.get(p.uid) !== -1);
++    bench = bench.filter((p) => pins.get(p.uid) !== -1);
++    for (let j = 0; j < bench.length; j++) {
++      if (pins.get(bench[j].uid) !== 1) continue;
++      if (set.length < Math.min(ps.deployCap, set.length + bench.length) && dropped.length) { set.push(bench[j]); bench.splice(j--, 1); dropped.pop(); continue; }
++      let i = set.length - 1;
++      while (i >= 0 && pins.get(set[i].uid) === 1) i--;
++      if (i < 0) break;
++      const out = set[i];
++      set[i] = bench[j];
++      bench[j] = out;
++    }
++    // seats a dropped piece left: the best of the bench
++    while (dropped.length && bench.length && set.length < ps.deployCap) { set.push(bench.shift()); dropped.pop(); }
++  }
+   let score = lineupScore(m, ps, set, ctx);
+   // identical pieces (same chess, same items — a bond can hang on an item pair) score alike: only the first is tried
+   const sig = (p) => `${p.id}|${(p.items || []).map((it) => it.id).sort().join('+')}`;
+@@ -1237,6 +1425,7 @@ function climbLineup(m, ps, ctx, set0, bench0) {
+       tried.add(sj);
+       for (let i = 0; i < set.length; i++) {
+         if (sig(set[i]) === sj) continue;
++        if (pins && pins.get(set[i].uid) === 1) continue;   // GarrisonAI SP_MODEL_LINEUP: the policy wants it fielded
+         const trial = set.slice();
+         trial[i] = bench[j];
+         const s = lineupScore(m, ps, trial, ctx);
+@@ -1648,6 +1837,28 @@ export function effDps(model, rec) {
+   return v;
+ }
+ 
++/**
++ * GarrisonAI SP_TRAIT_DPS: ATK factor of a 特质 that grows with the layers (贝洛内 / 斥罪: act1autochess_gar_eff_attrByBond,
++ * +atk per divide_num layers of its 盟约) — upstream plans them at their bare ATK: at 430 layers 贝洛内★ has 5 × that.
++ */
++function traitAtkMul(m, ps, rec) {
++  const gd = ps?.gd || m.gd;
++  let add = 0;
++  for (const gid of rec?.garrisonIds || []) {
++    const g = gd.garrison(gid);
++    if (g?.bbStr?.key !== 'act1autochess_gar_eff_attrByBond') continue;
++    const layers = String(g.bbStr.bond_id || '').split(',').reduce((s, b) => s + (Number(ps.layers?.[b.trim()]) || 0), 0);
++    add += (Number(g.bb?.atk) || 0) * Math.floor(layers / Math.max(1, Number(g.bb?.divide_num) || 1));
++  }
++  return 1 + add;
++}
++function traitDps(model, rec, mul) {
++  if (!(mul > 1) || !model?.armor?.length) return effDps(model, rec) * (mul > 1 ? mul : 1);
++  let v = 0;
++  for (const a of model.armor) v += a.w * dpsVs(rec, a.def, a.res, (rec.stats?.atk || 0) * mul);
++  return v;
++}
++
+ /** Share of a dealer's raw DPS that gets through the round's armour (1 for healers / no enemies). */
+ function armorFit(model, rec) {
+   const raw = dpsOf(rec);
+@@ -1668,6 +1879,7 @@ class Layout {
+     this.model = model;
+     this.p = params;
+     this.units = []; // { rec, key, dps, air, ground, block, heal, cover: Set }
++    this.toughRef = 0; // GarrisonAI `sturdy`: the lineup's average blocker (hits taken), set by planLayoutSteps
+   }
+ 
+   value() {
+@@ -1685,7 +1897,11 @@ class Layout {
+       }
+     }
+     const blockAt = new Map();
+-    for (const u of this.units) if (u.block > 0 && this.model.ground.has(u.key)) blockAt.set(u.key, (blockAt.get(u.key) || 0) + u.block);
++    // GarrisonAI `sturdy` (off by default): a blocker holds by how many of the round's hits it takes against the lineup's
++    // average blocker (toughRef, planLayoutSteps) — upstream counts every blocker's hold alike, whatever its HP and DEF
++    const sturdy = p.sturdy > 0 && this.toughRef > 0;
++    const toughMul = (u) => (sturdy ? Math.max(STURDY_MIN, Math.min(STURDY_MAX, (u.tough > 0 ? u.tough : this.toughRef) / this.toughRef)) : 1);
++    for (const u of this.units) if (u.block > 0 && this.model.ground.has(u.key)) blockAt.set(u.key, (blockAt.get(u.key) || 0) + u.block * toughMul(u));
+     let total = 0;
+     for (const rt of routes) {
+       let exp = 0;
+@@ -1731,6 +1947,20 @@ class Layout {
+     }
+     // ranged units standing on a road block and get hit: a small penalty per road tile they occupy
+     for (const u of this.units) if (!u.block && this.model.ground.has(u.key)) total -= p.roadPenalty * this.model.ground.get(u.key).flow;
++    // GarrisonAI `sturdy`: a unit of the ranged class on a road tile blocks like any other (block count 1 in the battle) —
++    // on a route where no melee blocker stands before it, it is the first thing the enemies reach: EXPOSED_COST of an
++    // enemy per enemy of that route (the road penalty above is 0.15 of one, wherever on the road it stands)
++    if (sturdy) {
++      const firstBlock = routes.map((rt) => {
++        if (rt.fly) return Infinity;
++        for (let i = 0; i < rt.tiles.length; i++) if (blockAt.has(rt.tiles[i])) return i;
++        return Infinity;
++      });
++      for (const u of this.units) {
++        if (u.block || !u.soft) continue;
++        for (const [ri, i] of this.model.index.get(u.key) || []) if (!routes[ri].fly && i < firstBlock[ri]) total -= p.sturdy * EXPOSED_COST * routes[ri].n;
++      }
++    }
+     return total;
+   }
+ }
+@@ -1739,11 +1969,53 @@ function unitOf(rec, key, r, c, dir = 'RIGHT', model = null) {
+   const block = isBlocker(rec) ? Math.max(1, rec.stats?.blockCnt ?? 1) : 0;
+   const atkMul = airflowAtkMul(model, key, dir);
+   return {
+-    rec, key, dir, dps: effDps(model, rec) * atkMul, atkMul, air: hitsFly(rec), ground: rec.attackKind !== 'heal' && !isHealer(rec),
++    rec, key, dir, dps: (model?.trait ? traitDps(model, rec, model.trait(rec)) : effDps(model, rec)) * atkMul, atkMul, air: hitsFly(rec), ground: rec.attackKind !== 'heal' && !isHealer(rec),
+     block, heal: isHealer(rec), cover: new Set(rangeTiles(rec, r, c, dir)),
++    // GarrisonAI `sturdy` (read by Layout.value only with params.sturdy): the round's hits the unit takes, and whether it
++    // blocks on a road without being a melee blocker
++    tough: toughOf(model, rec), soft: !block && (rec.stats?.blockCnt ?? 1) > 0,
+   };
+ }
+ 
++/** GarrisonAI `sturdy`: the bounds of a blocker's hold factor, and what an exposed ranged-class unit costs per enemy. */
++const STURDY_MIN = 0.4, STURDY_MAX = 2.5, EXPOSED_COST = 0.5;
++
++/**
++ * GarrisonAI `sturdy`: the hits of the round's enemies a record takes — its HP over their average hit after its DEF /
++ * RES (the wave's spawns by count, ATK × the round's multiplier, each enemy's damage type; `model.foeHits`, set by
++ * planLayoutSteps for a sturdy plan). 0 without the list: every caller then reads the factor 1. Cached per record.
++ */
++function toughOf(model, rec) {
++  const foes = model && model.foeHits;
++  if (!foes || !foes.length || !rec?.stats) return 0;
++  const cache = model.tough || (model.tough = new Map());
++  if (cache.has(rec)) return cache.get(rec);
++  let hit = 0;
++  for (const f of foes) hit += f.w * mitigate(f.atk, f.type, { def: rec.stats.def || 0, res: rec.stats.res || 0 });
++  const v = (rec.stats.maxHp || 0) / Math.max(1, hit);
++  cache.set(rec, v);
++  return v;
++}
++
++/** GarrisonAI `sturdy`: the round's hits, [{ w (share of the enemies), atk, type }] — a normal wave or the seat's boss wave. */
++function foeHitsOf(m, ps) {
++  const gd = ps?.gd || m.gd;
++  const wave = m.wave || bossWaveOf(m, ps)?.wave;
++  const mul = gd.enemyScale(m.round)?.atkMul ?? 1;
++  const out = [];
++  let total = 0;
++  for (const s of (wave && Array.isArray(wave.spawns) ? wave.spawns : [])) {
++    const e = s && s.tag !== 'part' ? gd.enemy(s.enemyKey) : null;
++    const atk = Number(e?.stats?.atk) || 0;
++    if (!(atk > 0)) continue;
++    const n = Math.max(1, s.count || 1);
++    out.push({ w: n, atk: atk * mul * (Number(s.mods?.atkMul) > 0 ? Number(s.mods.atkMul) : 1), type: e.stats.dmgType === 'arts' ? 'arts' : 'phys' });
++    total += n;
++  }
++  for (const f of out) f.w /= total;
++  return out;
++}
++
+ /** A layout plan: Map uid → tile key, plus `dirs`: Map uid → direction (UP|RIGHT|DOWN|LEFT). */
+ export class LayoutPlan extends Map {
+   constructor(entries) { super(entries); this.dirs = new Map(); }
+@@ -1776,13 +2048,24 @@ export function planLayout(m, ps, pieces, params = LAYOUT_PARAMS, opts = {}) {
+ /** planLayout as a step generator: yields after each placed piece (Match slices a bot's prep, see botPrepBeginSteps). */
+ export function* planLayoutSteps(m, ps, pieces, params = LAYOUT_PARAMS, { occupied = new Set(), recOf = null } = {}) {
+   const model = fieldModel(m, ps, params.body > 0);
++  model.trait = posSwitch('SP_TRAIT_DPS') > 0 ? (r) => traitAtkMul(m, ps, r) : null;
++  const tDps = (r) => dpsOf(r) * (model.trait ? model.trait(r) : 1);
+   const map = ps.deployMap();
+   const pgd = ps.gd || m.gd;
+   const rec = recOf || ((p) => (p.kind === 'token' ? pgd.token(p.id) : rangeRec(ps, pgd.chess(p.id))));
+   const layout = new Layout(model, params);
+   const rank = (p) => { const r = rec(p); return isBlocker(r) ? 0 : isHealer(r) ? 2 : 1; };
++  // GarrisonAI `sturdy` (params.sturdy > 0, off by default): the blockers pick their tiles by sturdiness (upstream: by
++  // DPS, so a guard picks before a tank), their hold counts by it and an exposed ranged-class unit costs (Layout.value)
++  const sturdy = params.sturdy > 0;
++  if (sturdy) {
++    if (!model.foeHits) model.foeHits = foeHitsOf(m, ps);
++    const tough = pieces.map((p) => rec(p)).filter((r) => isBlocker(r)).map((r) => toughOf(model, r)).filter((v) => v > 0);
++    layout.toughRef = tough.length ? tough.reduce((s, v) => s + v, 0) / tough.length : 0;
++  }
++  const first = (a, b) => (sturdy && rank(a) === 0 && rank(b) === 0 ? toughOf(model, rec(b)) - toughOf(model, rec(a)) : 0);
+   // [ASSUMED] Boss rounds place wider healing ranges first (#315). The last arrangement still rehearses.
+-  const order = pieces.slice().sort((a, b) => rank(a) - rank(b) || dpsOf(rec(b)) - dpsOf(rec(a))
++  const order = pieces.slice().sort((a, b) => rank(a) - rank(b) || first(a, b) || tDps(rec(b)) - tDps(rec(a))
+     || (!m.wave && isHealer(rec(a)) ? (rec(b)?.rangeGrid?.length || 0) - (rec(a)?.rangeGrid?.length || 0) : 0) || a.uid - b.uid);
+   const taken = new Set(occupied);
+   const out = new LayoutPlan();
+@@ -2024,7 +2307,9 @@ function distinctPlans(plans) {
+  * @returns {object}
+  */
+ function candidateOpts(m, ps, byUid, plan) {
+-  return { ...m._normalOpts(ps, { preview: true, board: plannedBoard(byUid, plan) }), fieldId: `r:${ps.playerId}` };
++  const opts = { ...m._normalOpts(ps, { preview: true, board: plannedBoard(byUid, plan) }), fieldId: `r:${ps.playerId}` };
++  if (posSwitch('SP_FAIR_SEED') > 0) opts.seed = (Number(opts.seed) ^ 0x5f3759df) >>> 0;   // GarrisonAI: no look ahead
++  return opts;
+ }
+ 
+ /**
+@@ -2037,6 +2322,154 @@ function candidateOpts(m, ps, byUid, plan) {
+  * `run(budgetMs)` steps until every candidate is done (false: still running); `done` is only true then, and `best`
+  * is the winner — the default plan (`plans[0]`) while no candidate beat it.
+  */
++const LAYOUT_PROBE = typeof process !== 'undefined' && Number(process.env?.SP_LAYOUT_PROBE || 0) > 0;
++/** GarrisonAI probe: one candidate of a rehearsal — its kind (plan.gaiKind) and what its battle ended with. */
++function layoutProbeRow(plan, battle, playerId) {
++  let pp = null;
++  try { pp = battle?.result?.()?.perPlayer?.[playerId] || null; } catch { pp = null; }
++  return { kind: plan?.gaiKind || '', dmg: Math.round(Number(pp?.bossDamage) || 0),
++    leaks: pp ? (pp.leaked || []).filter((l) => l && l.counted !== false).length : null, killed: pp?.killed ?? null, deaths: pp?.deaths ?? null };
++}
++/** GarrisonAI probe: label a candidate plan (read by layoutProbeRow only). */
++const gaiKind = (plan, kind) => { if (plan && !plan.gaiKind) plan.gaiKind = kind; return plan; };
++
++/** A copy of `plan` with `uid` on `key` facing `dir`; the piece there takes the vacated tile (null: it may not). */
++function movedPlan(plan, uid, key, dir, legal) {
++  const from = plan.get(uid);
++  const occ = [...plan.entries()].find(([u, k]) => k === key && u !== uid)?.[0];
++  if (occ != null && !legal.get(occ)?.has(from)) return null;
++  const next = new LayoutPlan(plan);
++  for (const [u, d] of plan.dirs || []) next.dirs.set(u, d);
++  for (const k of ['lineup', 'swaps']) if (plan[k]) next[k] = plan[k];
++  next.set(uid, key); next.dirs.set(uid, dir);
++  if (occ != null) next.set(occ, from);
++  return next;
++}
++const planSig = (plan) => [...plan.entries()].sort((a, b) => a[0] - b[0]).map(([u, k]) => `${u}@${k}:${planDir(plan, u)}`).join(' ');
++
++/**
++ * GarrisonAI SP_BOSS_SWEEP / SP_POS_TWIN: batches of further layouts, each made from the best one so far (`best()`) when the
++ * batch before it is rehearsed. Boss rounds: the dealers by what they could deal (trait ATK included), each on the tiles from
++ * which it reaches the leader — its body, or the tiles a walking one crosses. Then (normal rounds, the Final Assault) a 铃兰
++ * next to the 获得时 piece worth most, facing it: the next prep triggers it.
++ */
++const SWEEP_PIECES = 3;
++function* moreLayouts(m, ps, chosen, plans, best) {
++  const pgd = ps.gd || m.gd, deployMap = ps.deployMap();
++  const chess = chosen.filter((p) => p.kind === 'chess' && pgd.chess(p.id));
++  const recs = new Map(chess.map((p) => [p.uid, rangeRec(ps, pgd.chess(p.id))]));
++  const legal = new Map(chess.map((p) => [p.uid, new Set(legalTiles(deployMap, placeClass(ps, pgd.chess(p.id))).map(([r, c]) => tileKey(r, c)))]));
++  const seen = new Set(plans.map(planSig));
++  const fresh = (plan) => { if (!plan) return false; const s = planSig(plan); if (seen.has(s)) return false; seen.add(s); return true; };
++  let sweep = m.wave ? 0 : posSwitch('SP_BOSS_SWEEP'), twins = m.wave || m.round === m.gd.bossRound ? posSwitch('SP_POS_TWIN') : 0;
++  if (sweep > 0) {
++    const share = leaderShareOf(m, ps), model = fieldModel(m, ps), still = !!fieldModel(m, ps, true).lead;
++    const might = (p) => traitDps(model, recs.get(p.uid), traitAtkMul(m, ps, recs.get(p.uid)));
++    const tried = new Set();
++    for (let n = 0; n < SWEEP_PIECES && sweep > 0; n++) {
++      const base = best();
++      const p = chess.filter((q) => base.has(q.uid) && !tried.has(q.uid) && !isHealer(recs.get(q.uid))).sort((a, b) => might(b) - might(a) || a.uid - b.uid)[0];
++      if (!p) break;
++      tried.add(p.uid);
++      const list = [];
++      for (const key of legal.get(p.uid)) {
++        const [r, c] = parseKey(key), dup = new Set();
++        for (const dir of PLAN_DIRS) {
++          const cover = rangeTiles(recs.get(p.uid), r, c, dir), hit = share(new Set(cover)), s = cover.slice().sort().join(' ');
++          if (!(hit > 0) || dup.has(s)) continue;
++          dup.add(s);
++          list.push({ key, dir, hit });
++          if (dup.size >= (still ? 1 : 2)) break;
++        }
++      }
++      list.sort((a, b) => b.hit - a.hit);
++      const out = [];
++      for (const x of list) {
++        if (out.length >= sweep) break;
++        const plan = movedPlan(base, p.uid, x.key, x.dir, legal);
++        if (fresh(plan)) out.push(gaiKind(plan, 'sweep'));
++      }
++      sweep -= out.length;
++      if (out.length) yield out;
++    }
++  }
++  if (twins > 0) {
++    const ctx = context(m, ps), base = best();
++    const layers = (plan) => positionPrepLayers(m, ps, chosen, plan, ctx);
++    const now = layers(base), list = [], model = fieldModel(m, ps);
++    const value = (plan) => { const l = new Layout(model, LAYOUT_PARAMS); for (const p of chess) if (plan.has(p.uid)) { const [r, c] = parseKey(plan.get(p.uid)); l.units.push(unitOf(recs.get(p.uid), plan.get(p.uid), r, c, planDir(plan, p.uid), model)); } return l.value(); };
++    for (const p of chess) {
++      const t = base.has(p.uid) ? positionTraitsOf(m, ps, pgd.chess(p.id)).find((x) => x.kind === 'trigger') : null;
++      if (!t) continue;
++      for (const q of chess) {
++        if (q.uid === p.uid || !base.has(q.uid) || !acquireLayers(m, ps, pgd.chess(q.id)).size) continue;
++        for (let k = 1; k <= (t.n || 1); k++) for (const dir of PLAN_DIRS) {
++          const [dr, dc] = rotateOffset(0, k, dir);
++          // the 铃兰 to the piece, or the piece to the 铃兰
++          const [qr, qc] = parseKey(base.get(q.uid)), [pr, pc] = parseKey(base.get(p.uid));
++          const a = tileKey(qr - dr, qc - dc), b = tileKey(pr + dr, pc + dc);
++          if (legal.get(p.uid).has(a)) list.push(movedPlan(base, p.uid, a, dir, legal));
++          if (legal.get(q.uid).has(b)) { const x = movedPlan(base, q.uid, b, planDir(base, q.uid), legal); if (x) { x.dirs.set(p.uid, dir); list.push(x); } }
++        }
++      }
++    }
++    const good = list.filter(Boolean).map((plan) => ({ plan, n: layers(plan) })).filter((x) => x.n > now + 0.5);
++    for (const x of good) x.v = value(x.plan);
++    good.sort((a, b) => b.n - a.n || b.v - a.v);
++    const out = [];
++    for (const x of good) { if (out.length >= twins) break; if (fresh(x.plan)) { x.plan.gaiLayers = x.n; out.push(gaiKind(x.plan, 'twin')); } }
++    if (out.length) yield out;
++  }
++  yield* placedLayouts(m, ps, chosen, chess, legal, best, fresh);
++}
++
++const placeText = (k) => (typeof process !== 'undefined' ? process.env?.[k] : undefined) ?? (typeof focusTable === 'function' ? focusTable()?.env?.[k] : undefined) ?? '';
++let placeNet = null, placeNetFile = null;
++/** GarrisonAI SP_PLACE_K: layouts the placement model (SP_PLACE_NET) likes best near the best one so far; without a model random moves, one at a time. */
++function* placedLayouts(m, ps, chosen, chess, legal, best, fresh) {
++  const want = posSwitch('SP_PLACE_K');
++  if (!(want > 0)) return;
++  const file = placeText('SP_PLACE_NET'), byUid = new Map(chosen.map((p) => [p.uid, p]));
++  let x = ((m.round * 7919 + best().size * 104729) ^ [...best().keys()].reduce((s, k) => Math.imul(s, 31) + k, 7)) >>> 0 || 1;
++  const rnd = () => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x / 4294967296; };
++  if (!file) {
++    for (let k = 0, miss = 0; k < want && miss < 40;) {
++      const base = best(), on = chess.filter((p) => base.has(p.uid) && legal.get(p.uid)?.size);
++      if (!on.length) return;
++      const p = on[Math.floor(rnd() * on.length)], l = [...legal.get(p.uid)];
++      const plan = movedPlan(base, p.uid, rnd() < 0.15 ? base.get(p.uid) : l[Math.floor(rnd() * l.length)], PLAN_DIRS[Math.floor(rnd() * 4)], legal);
++      if (fresh(plan)) { k++; if (m.wave || m.round === m.gd.bossRound) try { plan.gaiLayers = positionPrepLayers(m, ps, chosen, plan, context(m, ps)); } catch { /* not counted */ } yield [gaiKind(plan, 'random')]; } else miss++;
++    }
++    return;
++  }
++  if (placeNetFile !== file) { placeNet = loadNet(JSON.parse(process.getBuiltinModule('node:fs').readFileSync(file, 'utf8'))); placeNetFile = file; }
++  const base = best(), opts = m.wave ? candidateOpts(m, ps, byUid, base) : bossCandidateOpts(m, ps, byUid, base);
++  if (!opts) return;
++  const spec = buildBattleSpec({ ...opts, ...(m.wave ? {} : { boss: { poolHp: opts.sharedBoss?.hp, poolMax: opts.sharedBoss?.maxHp } }) });
++  const env = { data: m.data, fieldModel, isBoss: (s) => s.kind === 'boss' || s.kind === 'hidden', rotateOffset, loadoutRecord, resolveRecordLoadout, attackRangeGrid };
++  const q = placeFight(env, { ...spec, lp: ps.lp }, [...ps.deployMap()]);
++  const ix = (key) => { const [r, c] = parseKey(key); return (r - 9) * 9 + (c - 2); }, keyOf = (t) => tileKey(9 + Math.floor(t / 9), 2 + (t % 9)), NET_DIRS = ['RIGHT', 'UP', 'DOWN', 'LEFT'];
++  const uid = q.units.map((u) => u.uid);
++  if (!uid.length || uid.some((id) => !base.has(id) || !legal.get(id)?.size)) return;
++  const start = q.units.map((u) => ((u.row - 9) * 9 + (u.col - 2)) * 4 + NET_DIRS.indexOf(u.dir)), taken = new Set(uid);
++  const blocked = new Set(spec.players[0].units.filter((u) => u.kind === 'token').map((u) => (u.row - 9) * 9 + (u.col - 2)));
++  for (const [id, key] of base) if (!taken.has(id)) blocked.add(ix(key));
++  const list = propose(scorer(placeNet, q), start, uid.map((id) => new Set([...legal.get(id)].map(ix))), { want: want + 2, evals: posSwitch('SP_PLACE_EVALS') || 500, rnd, blocked });
++  const out = [];
++  for (const { c } of list) {
++    if (out.length >= want) break;
++    const plan = new LayoutPlan(base);
++    for (const [id, d] of base.dirs || []) plan.dirs.set(id, d);
++    for (const k of ['lineup', 'swaps']) if (base[k]) plan[k] = base[k];
++    uid.forEach((id, i) => { plan.set(id, keyOf(c[i] >> 2)); plan.dirs.set(id, NET_DIRS[c[i] & 3]); });
++    if (fresh(plan)) out.push(gaiKind(plan, 'net'));
++  }
++  if (out.length) {
++    if (m.wave || m.round === m.gd.bossRound) try { const ctx = context(m, ps); for (const plan of out) plan.gaiLayers = positionPrepLayers(m, ps, chosen, plan, ctx); } catch { /* not counted */ }
++    yield out;
++  }
++}
++
+ export function createRehearsalJob(m, ps, chosen, plans, inputs, prebuilt = null, cap = null, limits = null) {
+   const ticks = Number.isFinite(cap) ? cap : rehearsalCap(m.wave && m.wave.timeLimit);
+   let run = null;
+@@ -2047,7 +2480,7 @@ export function createRehearsalJob(m, ps, chosen, plans, inputs, prebuilt = null
+   // §37.67: a Final Assault rehearsal counts each own operator's leader damage (by piece uid) for the damage items
+   const leads = [];
+   const countLead = faCountsLead(m, ps);
+-  const factories = !countLead ? built : built.map((f, i) => () => {
++  const counted = !countLead ? (f) => f : (f, i) => () => {
+     const battle = f();
+     const lead = leads[i] = new Map();
+     try {
+@@ -2058,20 +2491,55 @@ export function createRehearsalJob(m, ps, chosen, plans, inputs, prebuilt = null
+       }, { priority: -2000, owner: 'bot-fa-items' });
+     } catch { /* no counts: faItemTarget falls back to the DPS model */ }
+     return battle;
+-  });
++  };
++  const factories = built.map(counted);
++  // GarrisonAI probe (SP_LAYOUT_PROBE=1): the candidates' battles are kept until the job ends; globalThis.__layoutProbe
++  // then gets one record per rehearsal — the round, the pick, and each candidate's kind, leader damage, leaks and deaths
++  const probed = LAYOUT_PROBE ? [] : null;
++  const kept = !probed ? (f) => f : (f, i) => () => { const battle = f(); probed[i] = battle; return battle; };
++  const made = factories.map(kept);
++  const byUid = new Map(chosen.map((p) => [p.uid, p]));
++  let more = null, bonus = null;
++  /** GarrisonAI: the next batch of moreLayouts onto the run. False: no further one. */
++  const extend = () => {
++    if (more === null) more = limits?.stage || !(posSwitch('SP_BOSS_SWEEP') > 0 || posSwitch('SP_POS_TWIN') > 0 || posSwitch('SP_PLACE_K') > 0) ? false : moreLayouts(m, ps, chosen, plans, () => plans[run.score.index] || plans[0]);
++    if (!more) return false;
++    let r = null;
++    try { r = more.next(); } catch { r = null; }
++    if (!r || r.done) { more = false; return false; }
++    for (const plan of r.value) {
++      const i = plans.length;
++      plans.push(plan);
++      if (bonus) bonus.push(plan.gaiLayers || 0);
++      run.candidates.push(kept(counted(() => m.newBattle(m.wave ? candidateOpts(m, ps, byUid, plan) : bossCandidateOpts(m, ps, byUid, plan), { preview: true }), i), i));
++    }
++    return true;
++  };
+   const job = {
+     chosen, plans, inputs, cap: ticks, limits, stats: null, best: plans[0], done: false, pending: false,
+     run(budgetMs = Infinity, control = null) {
+       if (job.done) return true;
+-      if (!run) run = new RehearsalRun(factories, ps.playerId, ticks, limits || {});
++      if (!run && !m.wave && m.round === m.gd.bossRound && posSwitch('SP_POS_TWIN') > 0) {   // GarrisonAI: the Final Assault's layout is what the hidden core's prep starts with
++        try { const ctx = context(m, ps); for (const pl of plans) pl.gaiLayers = positionPrepLayers(m, ps, chosen, pl, ctx); limits = { ...(limits || {}), layerValue: 0.002 }; } catch { /* no layers counted */ }
++      }
++      if (!run && (posSwitch('SP_POS_TWIN') > 0 || plans.some((pl) => pl?.gaiLayers > 0))) limits = { ...(limits || {}), bonus: (bonus = plans.map((pl) => pl?.gaiLayers || 0)) };   // GarrisonAI SP_POS_MORE
++      if (!run && m.wave && posSwitch('SP_POS_LEAK') > 0 && ps.lp > (posSwitch('SP_POS_LP') || 8)) limits = { ...(limits || {}), leakLayers: posSwitch('SP_POS_LEAK') };
++      if (!run && !m.wave && posSwitch('SP_BOSS_FAST') > 0) limits = { ...(limits || {}), fast: 1 };   // GarrisonAI: a boss rehearsal that empties the pool counts by its time
++      if (!run) run = new RehearsalRun(made, ps.playerId, ticks, limits || {});
+       // A test replay (`control.replaying`) stops on the journalled step count, not the wall clock.
+       const replaying = !!(control && control.replaying);
+       const timed = !replaying && Number.isFinite(budgetMs);
+       const t0 = timed ? performance.now() : 0;
+       const over = () => (replaying ? control.stop() : performance.now() - t0 >= budgetMs);
+       job.done = run.run(timed || replaying ? over : null, control);
++      while (job.done && extend()) job.done = run.run(timed || replaying ? over : null, control);   // loop-cap: moreLayouts' batches
+       job.best = job.plans[run.score.index] || job.best;
+       if (countLead && job.done) ps._botFaLead = { round: m.round, lead: leads[run.score.index] || null };
++      if (probed && job.done) {
++        (globalThis.__layoutProbe ??= []).push({ round: m.round, boss: !m.wave, choice: run.score.index,
++          cands: plans.map((pl, i) => layoutProbeRow(pl, probed[i], ps.playerId)) });
++        probed.length = 0;
++      }
+       job.stats = { totalTicks: run.totalTicks, completed: run.completed, considered: run.index,
+         stopReason: run.stopReason, choice: run.score.index, candidates: factories.length };
+       return job.done;
+@@ -2127,7 +2595,7 @@ export function createRehearsal(m, ps, chosen, plans) {
+ export function* createRehearsalSteps(m, ps, chosen, plans, { delegate = false, pooled = false, limits = null, candidateLimit = m.botRehearsal, maxCandidates = 8 } = {}) {
+   const boss = !m.wave && bossWaveOf(m, ps);
+   const distinct = distinctPlans(plans);
+-  if ((!m.wave && !boss) || distinct.length < 2 || !(m.botRehearsal > 0)) return null;
++  if ((!m.wave && !boss) || distinct.length < ((boss && posSwitch('SP_BOSS_SWEEP') > 0) || posSwitch('SP_PLACE_K') > 0 ? 1 : 2) || !(m.botRehearsal > 0)) return null;
+   // [ASSUMED] #315: a boss field has no time limit. Cap the rehearsal; do not use the live fight's seed.
+   const cap = boss ? faRehearsalTicks(m) : null;
+   const cands = distinct.slice(0, Math.min(maxCandidates, candidateLimit));
+@@ -2429,6 +2897,41 @@ function pagerCarrier(m, ps, h) {
+   return best;
+ }
+ 
++/**
++ * 2026-12-09 (GarrisonAI, off unless SP_PAGER_WANT is set): a probe of the user's 杰西卡 route. The V3_1_1 寻呼模块
++ * offers 3 distinct operators carrying the carrier's FIRST bond (builtinMeta use_equip_spe_goods_first_bond: copy-weighted,
++ * tier ≤ the shop level, the carrier's own operator included), so it can fish strong 精准 / 奥术 operators (霍尔海雅 奥术/精准,
++ * 空弦 精准/远见) instead of the main's. SP_PAGER_WANT: base chess ids. The carrier: the owned piece whose first bond gives
++ * them the best chance to show, 1 − (1 − wanted copies / eligible copies)³; none reachable: null (the rule of before).
++ */
++function pagerWanted(m, ps, owned) {
++  const want = String(process.env.SP_PAGER_WANT || '').split(',').map((s) => s.trim()).filter(Boolean);
++  if (!want.length || !owned?.length) return null;
++  const gd = ps.gd || m.gd;
++  const level = ps.shop?.level || 1;
++  const byBond = new Map();
++  let best = null;
++  let bestP = 0;
++  for (const p of owned) {
++    const first = pieceBonds(gd, p, m.rules)[0];
++    if (!first) continue;
++    let P = byBond.get(first);
++    if (P == null) {
++      let all = 0;
++      let hit = 0;
++      for (const [id, e] of m.pool.entries) {
++        if (!(e.left > 0) || e.tier > level || !(gd.chess(id)?.bonds || []).includes(first)) continue;
++        all += e.left;
++        if (want.includes(id)) hit += e.left;
++      }
++      P = all > 0 ? 1 - (1 - hit / all) ** 3 : 0;
++      byBond.set(first, P);
++    }
++    if (P > bestP + 1e-9) { bestP = P; best = p; }
++  }
++  return best;
++}
++
+ /** §37.69: at the prep start the 杰西卡 seat equips a held 寻呼模块 at once and takes its offer. */
+ function pagerUse(m, ps) {
+   const gd = ps.gd || m.gd;
+@@ -3047,8 +3550,16 @@ function lineupDiffs(chosen, sets, sig = (set) => set.map((p) => p.uid).sort((a,
+  */
+ const FA_DAMAGE_WEIGHTS = Object.freeze([1, 3]);
+ export function faDamageLineups(m, ps, chosen, ctx = context(m, ps)) {
+-  if (m.wave || m.round !== m.gd.bossRound || !bossWaveOf(m, ps) || !ctx.model) return [];
+-  return lineupDiffs(chosen, FA_DAMAGE_WEIGHTS.map((w) => chooseLineup(m, ps, { ...ctx, faDps: w }).set));
++  refreshSmallCfg();
++  if (m.wave || !bossWaveOf(m, ps) || !ctx.model) return [];
++  const sets = m.round === m.gd.bossRound ? FA_DAMAGE_WEIGHTS.map((w) => chooseLineup(m, ps, { ...ctx, faDps: w }).set) : [];
++  // sp-gym v2d-2 (SP_SMALL_REHEARSE): the plan's additional 盟约 pushed to their highest reachable tiers, the units valued
++  // by their damage and as usual — at the leader's round and at the hidden core's; the rehearsal keeps what deals most
++  if (SMALL_REHEARSE > 0 && m.round >= m.gd.bossRound && planSmalls(m, ps).length) {
++    sets.push(chooseLineup(m, ps, { ...ctx, faDps: 3, smallPush: SMALL_PUSH }).set);
++    sets.push(chooseLineup(m, ps, { ...ctx, smallPush: SMALL_PUSH }).set);
++  }
++  return sets.length ? lineupDiffs(chosen, sets) : [];
+ }
+ 
+ /**
+@@ -3115,17 +3626,25 @@ export function* arrangeSteps(m, ps, { final = false, defer = false, delegate =
+   // A boss round has no `m.wave`. The already-planned boss group is rehearsed the same way, on its own seed.
+   if (final && (m.wave || bossWaveOf(m, ps)) && m.botRehearsal > 0) {
+     for (const v of REHEARSAL_VARIANTS) plans.push(yield* planLayoutSteps(m, ps, chosen, { ...LAYOUT_PARAMS, ...v }));
++    plans.forEach((pl, i) => gaiKind(pl, `v${i}`));
++    // GarrisonAI SP_FRONT_STURDY: the sturdy plan (planLayoutSteps `sturdy`) right after the default one, inside the
++    // rehearsal budget; 2: in front of it (and the only plan where nothing is rehearsed, below)
++    const frontSturdy = gaiLevel('SP_FRONT_STURDY');
++    if (frontSturdy > 0) {
++      const sp = gaiKind(yield* planLayoutSteps(m, ps, chosen, { ...LAYOUT_PARAMS, sturdy: 1 }), 'sturdy');
++      if (frontSturdy >= 2) plans.unshift(sp); else plans.splice(1, 0, sp);
++    }
+     // §37.33 the leader chain goes right after the default plan, inside the rehearsal budget (Final Assault only)
+     const chain = leaderChainPlan(m, ps, chosen, plans[0]);
+-    if (chain) plans.splice(1, 0, chain);
++    if (chain) plans.splice(1, 0, gaiKind(chain, 'chain'));
+     // §37.61 a self-bound leader's body plans go in right after the default plan (Final Assault and Hidden Core)
+     if (!m.wave && fieldModel(m, ps, true).lead) {
+       const body = [];
+-      for (let i = 0; i < FA_BODY_PLANS; i++) body.push(yield* planLayoutSteps(m, ps, chosen, { ...LAYOUT_PARAMS, ...REHEARSAL_VARIANTS[i % REHEARSAL_VARIANTS.length], body: FA_BODY_WEIGHT }));
++      for (let i = 0; i < FA_BODY_PLANS; i++) body.push(gaiKind(yield* planLayoutSteps(m, ps, chosen, { ...LAYOUT_PARAMS, ...REHEARSAL_VARIANTS[i % REHEARSAL_VARIANTS.length], body: FA_BODY_WEIGHT }), 'body'));
+       plans.splice(1, 0, ...body);
+     }
+   } else {
+-    plans.push(yield* planLayoutSteps(m, ps, chosen));
++    plans.push(yield* planLayoutSteps(m, ps, chosen, gaiLevel('SP_FRONT_STURDY') >= 2 ? { ...LAYOUT_PARAMS, sturdy: 1 } : LAYOUT_PARAMS));
+   }
+   let rehChosen = chosen;
+   let extra = 0;
+@@ -3139,7 +3658,7 @@ export function* arrangeSteps(m, ps, { final = false, defer = false, delegate =
+         const pl = yield* planLayoutSteps(m, ps, a.set, { ...LAYOUT_PARAMS, ...REHEARSAL_VARIANTS[0] });
+         pl.lineup = new Set(a.set.map((p) => p.uid));
+         pl.swaps = [[a.outUid, a.inPiece.uid]];
+-        altPlans.push(pl);
++        altPlans.push(gaiKind(pl, 'alt'));
+       }
+       plans.splice(1, 0, ...altPlans);
+       rehChosen = [...chosen, ...alts.map((a) => a.inPiece)];
+@@ -3148,11 +3667,17 @@ export function* arrangeSteps(m, ps, { final = false, defer = false, delegate =
+   }
+   if (candidatePlans && final && m.wave && m.botRehearsal > 1) {
+     plans = yield* candidatePlans(m, ps, chosen, plans);
++    for (const pl of plans) gaiKind(pl, 'contact');
+   }
+   // §37.37 the positional traits' arrangement goes first (the rehearsal still prefers one that leaks less or kills more)
+   if (final && plans.length) {
++    const free = m.wave && m.botRehearsal > 1 && posSwitch('SP_POS_MORE') > 0 ? posSwitch('SP_POS_TOL') : 0;   // GarrisonAI: the freer positional candidate
++    const wide = free > POSITION_TOLERANCE ? yield* positionPlanSteps(m, ps, chosen, plans[0], ctx, { tolerance: free }) : null;
+     const pos = yield* positionPlanSteps(m, ps, chosen, plans[0], ctx);
+-    if (pos) { if (plans[0].lineup) pos.lineup = plans[0].lineup; plans.unshift(pos); }
++    if (wide) { if (plans[0].lineup) wide.lineup = plans[0].lineup; plans.unshift(gaiKind(wide, 'pos-wide')); }
++    if (pos) { if (plans[0].lineup) pos.lineup = plans[0].lineup; plans.unshift(gaiKind(pos, 'pos')); }
++    // GarrisonAI SP_POS_MORE: what each candidate's positions bring outside the battle, for the rehearsal's layer tie-break
++    if (m.wave && m.botRehearsal > 1 && posSwitch('SP_POS_MORE') > 0) for (const pl of plans) pl.gaiLayers = positionPrepLayers(m, ps, chosen, pl, ctx);
+   }
+   // §37.62 the damage lineups: their default plan and, for a self-bound leader, the body plan, for a walking one the
+   // leader chain; §37.63 the co-op alternatives of a normal round: their default plan — after the candidates the
+@@ -3172,6 +3697,7 @@ export function* arrangeSteps(m, ps, { final = false, defer = false, delegate =
+         const first = yield* planLayoutSteps(m, ps, d.set);
+         const second = !boss ? null : bodyLead ? yield* planLayoutSteps(m, ps, d.set, { ...LAYOUT_PARAMS, body: FA_BODY_WEIGHT })
+           : leaderChainPlan(m, ps, d.set, first);
++        gaiKind(first, 'dmg'); gaiKind(second, bodyLead ? 'dmg-body' : 'dmg-chain');
+         for (const pl of [first, second]) if (pl) { pl.lineup = lineup; pl.swaps = d.swaps; add.push(pl); }
+         for (const q of d.ins) if (!known.has(q.uid)) { known.add(q.uid); rehChosen = [...rehChosen, q]; }
+       }
+@@ -3250,9 +3776,65 @@ export function* arrangeSteps(m, ps, { final = false, defer = false, delegate =
+ const GIFT_VALUE = 12;
+ /** [ASSUMED] §37.37: the share of the default plan's layout value a positional placement may give up. */
+ const POSITION_TOLERANCE = 0.03;
++/**
++ * GarrisonAI SP_POS_MORE=1 (2026-12-07; off by default): the position traits positionTraitsOf did not know —
++ *   铃兰★  SERVER_TRIGGER_FRONT_COUNT: every prep the 获得时 traits of the next two pieces in front (garrisons/meta.js runs it;
++ *          only the one-tile trait of the plain 铃兰 was placed for): 忍冬★ in front is +12 on each of its 盟约 a round;
++ *   阿米娅   the trait it gives the piece in front (garrison_235: +1 / +2 at every layer gain in battle);
++ *   旅骨    at the prep's end the active 盟约 of the piece in front + its sell price × 1 / 2 —
++ * and a rehearsed layout's layers count what its positions bring outside the battle (positionPrepLayers) beside what the
++ * battle gained. SP_POS_TOL=0.12: where a rehearsal judges it, one more positional candidate that may give up this share
++ * of the layout value (a leak more than another candidate still loses).
++ */
++const posSwitch = (k) => Number((typeof process !== 'undefined' ? process.env?.[k] : undefined) ?? (typeof focusTable === 'function' ? focusTable()?.env?.[k] : undefined) ?? 0) || 0;
+ 
+ const numOr = (v, d = 0) => (Number.isFinite(Number(v)) && v !== '' && v != null ? Number(v) : d);
+ 
++// GarrisonAI SP_POS_W (2026-12-10): { 盟约: factor } on a 盟约's layer weight in the position values only, e.g.
++// {"visiShip":1.6}: 远见's layers pay funds every round (the user's 四合院 feeds 空弦: 精准 + 远见), which the plain weight
++// (0.3 for every additional 盟约) does not tell from 奥术's. Not set: 1 for all, as before.
++let _posW;
++const posW = (b) => {
++  if (_posW === undefined) {
++    try { _posW = JSON.parse((typeof process !== 'undefined' ? process.env?.SP_POS_W : undefined) ?? (typeof focusTable === 'function' ? focusTable()?.env?.SP_POS_W : undefined) ?? 'null'); } catch { _posW = null; }
++  }
++  const f = _posW ? Number(_posW[b]) : NaN;
++  return f > 0 ? f : 1;
++};
++
++/**
++ * GarrisonAI SP_POS_BATTLE=2 (2026-12-10, the user's 四合院: 空弦 带 1 技能, 触发速度快): how many times a chess starts its
++ * skill in a fight of about POS_FIGHT_S seconds, by the skill it is deployed with under the seat's loadout. A trait
++ * granted to it that pays per skill start (华法琳: +1 a start, at most 7 a round) is worth min(cap, starts x add), not a
++ * flat share of the cap: 空弦 with 箭矢·散逸 (4 attacks a start) fills it, one with a 37-point skill starts once.
++ * [ASSUMED] a skill point takes 1 s by time, 1.1 s by attack, 2 s by damage taken; a skill of unlimited duration starts
++ * once (twice when its text says the second start is the lasting one).
++ */
++const POS_FIGHT_S = 60;
++export function skillStarts(ps, rec) {
++  if (!rec) return 0;
++  let sk = null;
++  try {
++    const body = typeof ps?.fieldRecord === 'function' ? ps.fieldRecord(rec) || rec : rec;
++    sk = loadoutRecord(body, resolveRecordLoadout(body, typeof ps?.loadoutFor === 'function' ? ps.loadoutFor(rec) : null))?.skill;
++  } catch { sk = null; }
++  sk = sk || rec.skill || (rec.skills || []).find((s) => s && s.isDefault) || (rec.skills || [])[0];
++  const cost = numOr(sk?.spCost);
++  if (!sk || !(cost > 0)) return 0;
++  const per = sk.spType === 'INCREASE_WITH_TIME' ? 1 : sk.spType === 'INCREASE_WHEN_ATTACK' ? 1.1 : 2;
++  const first = Math.max(0, cost - numOr(sk.initSp)) * per;
++  if (first > POS_FIGHT_S) return 0;
++  const text = String(sk.desc || '');
++  if (text.includes('持续时间无限')) return text.includes('第二次') && first + cost * per + Math.max(0, numOr(sk.duration)) <= POS_FIGHT_S ? 2 : 1;
++  return 1 + Math.floor((POS_FIGHT_S - first) / Math.max(1, cost * per + Math.max(0, numOr(sk.duration))));
++}
++/** Layers a per-skill-start trait with blackboard `bb` brings its carrier `q` a round (SP_POS_BATTLE: 0 / 1 a flat share of the cap, 2 by the skill's tempo). */
++function useskillLayers(m, ps, q, bb) {
++  const cap = numOr(bb?.max_add_count_per_battle, 10), lvl = posSwitch('SP_POS_BATTLE');
++  if (lvl < 2) return (lvl > 0 ? 0.8 : 0.5) * cap;
++  return Math.min(cap, skillStarts(ps, chessRec(m, q.id, ps)) * numOr(bb?.bond_add_count, 1));
++}
++
+ /**
+  * §37.37 The 特质 of a chess whose gain depends on where it stands, from the garrison data (cached per chess id):
+  *   pos      SERVER_ADD_BOND_POSITION — the active bonds of the piece in front (空弦, 引星棘刺) or behind (断崖, 见行者) +n
+@@ -3286,11 +3868,23 @@ export function positionTraitsOf(m, ps, c) {
+       // a granted trait, targets read from the text as garrisons/battle.js grantTargets does; only one that adds layers
+       const g2 = gd.garrison(bs.give_garrison_id ?? bs.give_garrion_id);
+       const desc = String(g.desc || '');
+-      if (g2 && /层数\+/.test(String(g2.desc || '')) && !desc.includes('所有')) {
++      if (g2 && g2.effectKey === 'act3autochess_gar_effect_ex_bond_cnt' && desc.includes('身前一格') && posSwitch('SP_POS_MORE') > 0) out.push({ kind: 'extra', n: numOr(g2.bb?.extra_cnt, 1) });
++      else if (g2 && /层数\+/.test(String(g2.desc || '')) && !desc.includes('所有')) {
+         out.push(desc.includes('同一行最右边') ? { kind: 'mostRight', g2 } : { kind: 'grant', g2, need: bs.check_bond_id || null });
+       }
+     } else if (g.effectKey === 'act1autochess_gar_event_addition_cnt') out.push({ kind: 'extra', n: numOr(bb.extra_cnt, 1) });
+     else if (g.effectKey === 'SERVER_TRIGGER_ANOTHER' && bs.scope === 'front' && bs.event === 'SERVER_GAIN') out.push({ kind: 'trigger' });
++    else if (g.effectKey === 'SERVER_TRIGGER_FRONT_COUNT' && bs.event === 'SERVER_GAIN' && posSwitch('SP_POS_MORE') > 0) out.push({ kind: 'trigger', n: Math.max(1, numOr(bb.count, 1)) });
++    else if (g.effectKey === 'SERVER_ADD_BOND_POSITION_COUNT_SELL_PRICE' && bs.dir !== 'behind' && posSwitch('SP_POS_MORE') > 0) out.push({ kind: 'sell', n: numOr(bb.multi, 1) });
++    // GarrisonAI SP_POS_BATTLE=1 (2026-12-10, the user: 佩佩 身后一格没放人; off by default): an IN_BATTLE layer trait
++    // that also pays the piece behind / in front (garrisons/battle.js bond_allinrange + bond_range_id b-N / f-N; 佩佩's
++    // second trait garrison_237: the piece behind + 1 / 2 a sleep or stun in range, capped 9 / 18 a battle). [ASSUMED]
++    // a battle reaches 0.8 of the cap (the user: 一回合 9 层).
++    else if (g.eventType === 'IN_BATTLE' && bs.garrison_type === 'garrison_add_bond' && bs.bond_type === 'bond_allinrange' && /^[bf]-/.test(String(bs.bond_range_id || '')) && posSwitch('SP_POS_BATTLE') > 0) {
++      out.push({ kind: 'pos', off: String(bs.bond_range_id)[0] === 'b' ? -1 : 1, n: 0.8 * numOr(bb.max_add_count_per_battle, 9) });
++    }
++    // Mon3tr (the user, 2026-12-10): 周围八格干员每场战斗的叠层上限 +30% - the capped battle gains of the pieces around it
++    else if (g.effectKey === 'act3autochess_gar_effect_bondstackmax' && posSwitch('SP_POS_BATTLE') > 0) out.push({ kind: 'capUp', f: numOr(bb.max_factor, 0.3) });
+     else if (g.effectKey === 'SERVER_FRONT_SAME_EFFECT_PREP_START') out.push({ kind: 'copy', event: 'SERVER_PREP_START' });
+     else if (g.effectKey === 'SERVER_FRONT_SAME_EFFECT_PREP_FIN') out.push({ kind: 'copy', event: 'SERVER_PREP_FIN' });
+     for (let i = before; i < out.length; i++) out[i].on = g.eventType;
+@@ -3398,7 +3992,7 @@ export function positionTraitValue(m, ps, view, W, p, key, dir, t, final) {
+       const q = front();
+       if (!q || (t.need && !bondsOf(q).includes(t.need))) return 0;
+       const bb = t.g2.bb || {}, bs = t.g2.bbStr || {};
+-      const n = bs.key === 'act1autochess_gar_event_useskill' ? 0.5 * numOr(bb.max_add_count_per_battle, 10) : 4;
++      const n = bs.key === 'act1autochess_gar_event_useskill' ? useskillLayers(m, ps, q, bb) : 4;
+       return sum(bs.bond_type === 'bond_self' ? bondsOf(q) : bondList(bs.bond_id), n);
+     }
+     case 'mostRight': {
+@@ -3413,9 +4007,63 @@ export function positionTraitValue(m, ps, view, W, p, key, dir, t, final) {
+     }
+     case 'extra': {
+       const q = front();
+-      return q ? bondsOf(q).filter((b) => layerCredit(gd, b) && engineFor(m, chessRec(m, q.id, ps), b)).reduce((s, b) => s + 4 * t.n * W(b), 0) : 0;
++      if (!q) return 0;
++      // GarrisonAI SP_POS_BATTLE (2026-12-10, the user's 四合院: 空弦 in the middle, 华法琳 and 阿米娅 facing her): the
++      // gains other pieces give the same piece in battle count too - a granted skill trait (华法琳: 0.8 of its cap) and
++      // a battle trait that pays the piece behind / in front (佩佩) - each one + n with 阿米娅 in front of it.
++      let given = 0;
++      if (posSwitch('SP_POS_BATTLE') > 0) {
++        for (const [k, x] of view.at) {
++          if (x.kind !== 'chess' || x.uid === p.uid || x.uid === q.uid) continue;
++          const xd = view.dirOf.get(x.uid);
++          for (const tx of positionTraitsOf(m, ps, chessRec(m, x.id, ps))) {
++            if (tx.on !== 'IN_BATTLE') continue;
++            if (tx.kind === 'grant' && chessAhead(view, k, xd, 1) === q && (!tx.need || bondsOf(q).includes(tx.need))) {
++              const b2 = tx.g2.bb || {};
++              given += tx.g2.bbStr?.key === 'act1autochess_gar_event_useskill' ? useskillLayers(m, ps, q, b2) : 4;
++            } else if (tx.kind === 'pos' && chessAhead(view, k, xd, tx.off) === q) given += tx.n;
++          }
++        }
++      }
++      return bondsOf(q).filter((b) => layerCredit(gd, b)).reduce((s, b) => s + ((engineFor(m, chessRec(m, q.id, ps), b) ? 4 : 0) + given) * t.n * W(b), 0);
+     }
+-    case 'trigger': { const q = front(); return q ? [...acquireLayers(m, ps, chessRec(m, q.id, ps)).entries()].reduce((s, [b, n]) => s + (layerCredit(gd, b) ? n * W(b) : 0), 0) : 0; }
++    case 'trigger': {
++      let v = 0;
++      for (let k = 1; k <= (t.n || 1); k++) {
++        const q = chessAhead(view, key, dir, k);
++        if (q) for (const [b, n] of acquireLayers(m, ps, chessRec(m, q.id, ps))) v += layerCredit(gd, b) ? n * W(b) : 0;
++      }
++      return v;
++    }
++    case 'capUp': {
++      // [ASSUMED] a capped battle trait reaches 0.8 of its cap; the raise pays that share of it again, on each piece
++      // of the 8 tiles around: its own capped traits and those other pieces grant it (华法琳) or pay it (佩佩)
++      const [r0, c0] = parseKey(key);
++      let v = 0;
++      for (const [k, q] of view.at) {
++        if (q.kind !== 'chess' || q.uid === p.uid) continue;
++        const [r, c] = parseKey(k);
++        if (Math.max(Math.abs(r - r0), Math.abs(c - c0)) > 1) continue;
++        const qr = chessRec(m, q.id, ps);
++        let capped = 0;
++        for (const gid of qr?.garrisonIds || []) {
++          const g = gd.garrison(gid);
++          if (g && g.eventType === 'IN_BATTLE' && g.bbStr?.garrison_type === 'garrison_add_bond' && g.bbStr?.bond_type === 'bond_self' && numOr(g.bb?.max_add_count_per_battle) > 0) capped += 0.8 * numOr(g.bb.max_add_count_per_battle);
++        }
++        for (const [k2, x] of view.at) {
++          if (x.kind !== 'chess' || x.uid === q.uid) continue;
++          const xd = view.dirOf.get(x.uid);
++          for (const tx of positionTraitsOf(m, ps, chessRec(m, x.id, ps))) {
++            if (tx.on !== 'IN_BATTLE') continue;
++            if (tx.kind === 'grant' && chessAhead(view, k2, xd, 1) === q && tx.g2.bbStr?.key === 'act1autochess_gar_event_useskill') capped += useskillLayers(m, ps, q, tx.g2.bb);
++            else if (tx.kind === 'pos' && chessAhead(view, k2, xd, tx.off) === q) capped += tx.n;
++          }
++        }
++        if (capped > 0) v += sum(bondsOf(q), t.f * capped);
++      }
++      return v;
++    }
++    case 'sell': { const q = front(); return q ? sum(bondsOf(q), t.n * numOr(chessRec(m, q.id, ps)?.sellPrice, 1)) : 0; }
+     case 'copy': {
+       // 进入休整期时 pays at the next prep: nothing after the Final Assault prep
+       if (final && t.event === 'SERVER_PREP_START') return 0;
+@@ -3651,6 +4299,22 @@ function positionValue(m, ps, view, W, final, dm = null) {
+   return v;
+ }
+ 
++/** GarrisonAI SP_POS_MORE: the layers (focus-bond equivalents) a plan's position traits bring outside the battle: at the next prep's start and at this one's end. */
++function positionPrepLayers(m, ps, chosen, plan, ctx) {
++  const pgd = ps.gd || m.gd;
++  const chess = chosen.filter((p) => p.kind === 'chess' && plan.has(p.uid));
++  const inSet = new Set(chess.map((p) => p.uid));
++  const bonds = computeBonds(pgd, { board: new Map(chess.map((p, i) => [`x${i}`, p])), hand: ps.hand.filter((p) => p && !inSet.has(p.uid)), layers: ps.layers, bondCountBonus: ps.bondCountBonus });
++  const W = (b) => bondLayerWeight(pgd, bonds, b, ctx.focus) * posW(b);
++  const view = planView(plan, chess);
++  let v = 0;
++  for (const [uid, key] of view.keyOf) {
++    const p = view.byUid.get(uid);
++    for (const t of positionTraitsOf(m, ps, chessRec(m, p.id, ps))) if (t.on !== 'IN_BATTLE') v += positionTraitValue(m, ps, view, W, p, key, view.dirOf.get(uid), t, false);
++  }
++  return v;
++}
++
+ /**
+  * §37.37 [ASSUMED] The default plan rearranged for the positional traits: moves of a trait piece (any legal tile and
+  * facing, swapping with the occupant) and of a partner onto the tile a trait looks at, kept while the positional value
+@@ -3658,7 +4322,7 @@ function positionValue(m, ps, view, W, final, dm = null) {
+  * candidate that leaks less or kills more still beats it. Null when nothing improves.
+  * `devourOnly`: §37.70's devour-safe twin. `feed`: §37.77's feeding candidate, with `rate` only its rating of `base`.
+  */
+-export function* positionPlanSteps(m, ps, chosen, base, ctx, { devourOnly = false, feed = false, rate = false } = {}) {
++export function* positionPlanSteps(m, ps, chosen, base, ctx, { devourOnly = false, feed = false, rate = false, tolerance = POSITION_TOLERANCE } = {}) {
+   const pgd = ps.gd || m.gd;
+   const chess = chosen.filter((p) => p.kind === 'chess' && base.has(p.uid));
+   const final = !m.wave && m.round === m.gd.bossRound;
+@@ -3667,7 +4331,7 @@ export function* positionPlanSteps(m, ps, chosen, base, ctx, { devourOnly = fals
+   const board = new Map(chess.map((p, i) => [`x${i}`, p]));
+   const inSet = new Set(chess.map((p) => p.uid));
+   const bonds = computeBonds(pgd, { board, hand: ps.hand.filter((p) => p && !inSet.has(p.uid)), layers: ps.layers, bondCountBonus: ps.bondCountBonus });
+-  const W = (b) => bondLayerWeight(pgd, bonds, b, ctx.focus);
++  const W = (b) => bondLayerWeight(pgd, bonds, b, ctx.focus) * posW(b);
+   // the devour where it brings layers (a normal round). The boss-prep candidate generator still skips that layer
+   // model when there is no wave, except feeding candidates. The rehearsal battle itself follows
+   // bossLayerGainsEnabled, so this estimate can miss 阿戈尔 layers on a 规程 Final Assault. What the devour hands
+@@ -3700,7 +4364,7 @@ export function* positionPlanSteps(m, ps, chosen, base, ctx, { devourOnly = fals
+     : devourOnly ? (plan) => devourValue(planView(plan, chess), dm, W('egirShip'))
+       : (plan) => positionValue(m, ps, planView(plan, chess), W, final, dm);
+   if (rate) return score(base);
+-  const floor = feed ? -Infinity : (() => { const v = layoutValue(base); return v - POSITION_TOLERANCE * Math.abs(v); })();
++  const floor = feed ? -Infinity : (() => { const v = layoutValue(base); return v - tolerance * Math.abs(v); })();
+   let cur = new LayoutPlan(base);
+   for (const [u, d] of base.dirs) cur.dirs.set(u, d);
+   let curT = score(cur);
+@@ -3736,7 +4400,7 @@ export function* positionPlanSteps(m, ps, chosen, base, ctx, { devourOnly = fals
+       const key = cur.get(uid), dir = planDir(cur, uid);
+       const [r] = parseKey(key);
+       const spots = new Set();
+-      for (const k of [1, -1]) { const [pr, pc] = parseKey(key); const [dr, dc] = rotateOffset(0, k, dir); spots.add(tileKey(pr + dr, pc + dc)); }
++      for (const k of posSwitch('SP_POS_MORE') > 0 ? [1, 2, -1] : [1, -1]) { const [pr, pc] = parseKey(key); const [dr, dc] = rotateOffset(0, k, dir); spots.add(tileKey(pr + dr, pc + dc)); }
+       for (const [rr, cc] of legalTiles(deployMap, 'all')) if (rr === r) spots.add(tileKey(rr, cc));
+       for (const q of chess) {
+         if (q.uid === uid) continue;
+@@ -3827,6 +4491,41 @@ export function* leaderHoldPlansSteps(m, ps, chosen) {
+   return out;
+ }
+ 
++/**
++ * GarrisonAI (2026-12-06) — switches of the layout candidates, off unless set (without them every candidate is
++ * upstream's); from the environment or, without it, the opening table's "env" (as the SP_SMALL_* switches):
++ *   SP_HIDDEN_CHAIN=1  the leader chain (leaderChainPlan) is also a candidate at the hidden core. A walking 假想敌 is
++ *     held there only where the default planner happens to put a blocker: on 40 seeds the hidden 鳍 stood blocked
++ *     19–30 % of its fight, and it keeps 70 % damage resistance while nobody blocks it (regulation-bosses.js kitEel).
++ *   SP_CHAIN_STURDY=1  the chain's blockers by the leader's hits they take (leaderHitsTaken), the sturdiest where the
++ *     leader arrives first (upstream: the lineup's order), and the other units aimed by the time the leader spends
++ *     with each blocker.
++ * Only candidates: the boss rehearsal keeps one when it deals more leader damage.
++ */
++const gaiLevel = (k) => Math.max(0, Number((typeof process !== 'undefined' ? process.env?.[k] : undefined) ?? focusTable()?.env?.[k] ?? 0) || 0);
++const gaiSwitch = (k) => gaiLevel(k) > 0;
++
++/**
++ * The hits of the round's leader a deployed piece takes: its HP over one hit after its DEF / RES — the record's stats ×
++ * its 练度 (shared/potential.js cultivateMul), the leader's ATK × the round's multiplier and its damage type. Items,
++ * bonds and healing are not counted: an order for the chain, not a forecast.
++ */
++function leaderHitsTaken(m, ps, piece) {
++  const gd = ps.gd || m.gd;
++  const rec = chessRec(m, piece.id, ps);
++  if (!rec?.stats) return 0;
++  const g = bossWaveOf(m, ps);
++  const sp = g && Array.isArray(g.wave.spawns) ? g.wave.spawns.find((s) => s && s.tag === 'boss') : null;
++  const foe = sp ? gd.enemy(sp.enemyKey) : null;
++  const cv = typeof ps.cultivationFor === 'function' ? ps.cultivationFor(rec) : null;
++  const mul = cv ? cultivateMul((id) => gd.effect(id), cv.cultivate) : null;
++  const hp = (rec.stats.maxHp || 0) * (mul?.hp ?? 1);
++  const def = (rec.stats.def || 0) * (mul?.def ?? 1);
++  const atk = Math.max(1, (Number(foe?.stats?.atk) || 500) * (gd.enemyScale(m.round)?.atkMul ?? 1));
++  const type = foe?.stats?.dmgType === 'arts' ? 'arts' : 'phys';
++  return hp / Math.max(1, mitigate(atk, type, { def, res: rec.stats.res || 0 }));
++}
++
+ /**
+  * §37.33 [ASSUMED] One more boss-round candidate (round-54 Opus solo game, seed 1): the blockers on consecutive tiles
+  * of the leader's route where it passes most (its loop), facing the way it comes, and every other unit re-aimed at
+@@ -3835,8 +4534,11 @@ export function* leaderHoldPlansSteps(m, ps, chosen) {
+  * 36 → 42 wins on 80 seeds, co-op HARD 27 → 28 on 40, leader pool completion up on every configuration).
+  */
+ export function leaderChainPlan(m, ps, chosen, base) {
+-  // the Final Assault only: the hidden core was not measured (a boosted golden lost its 隐秘核心 clear with it)
+-  if (m.wave || m.round !== m.gd.bossRound || !bossWaveOf(m, ps) || !base) return null;
++  // the Final Assault only: the hidden core was not measured (a boosted golden lost its 隐秘核心 clear with it) —
++  // GarrisonAI: SP_HIDDEN_CHAIN=1 allows it there against a leader that walks (no body model: not self-bound)
++  const hiddenCore = m.round === m.gd.hiddenRound && m.round !== m.gd.bossRound;
++  if (m.wave || !(m.round === m.gd.bossRound || (hiddenCore && gaiSwitch('SP_HIDDEN_CHAIN'))) || !bossWaveOf(m, ps) || !base) return null;
++  if (hiddenCore && fieldModel(m, ps, true).lead) return null;
+   const model = fieldModel(m, ps);
+   const lead = model.routes.find((rt) => !rt.fly && rt.dwell > 0);
+   if (!lead || lead.tiles.length < 2) return null;
+@@ -3848,7 +4550,14 @@ export function leaderChainPlan(m, ps, chosen, base) {
+   for (const k of lead.tiles) visits.set(k, (visits.get(k) || 0) + 1);
+   const order = [];
+   for (const k of lead.tiles) if (melee.has(k) && !order.includes(k)) order.push(k);
+-  const blockers = chosen.filter((p) => p.kind === 'chess' && isBlocker(recs.get(p.uid)) && classOf(p) !== 'ranged');
++  let blockers = chosen.filter((p) => p.kind === 'chess' && isBlocker(recs.get(p.uid)) && classOf(p) !== 'ranged');
++  // GarrisonAI: SP_CHAIN_STURDY=1 — the blockers by the leader's hits they take, the sturdiest where it arrives first
++  const sturdy = gaiSwitch('SP_CHAIN_STURDY');
++  const hits = new Map();
++  if (sturdy) {
++    for (const p of blockers) hits.set(p.uid, leaderHitsTaken(m, ps, p));
++    blockers = blockers.slice().sort((a, b) => hits.get(b.uid) - hits.get(a.uid) || a.uid - b.uid);
++  }
+   const n = Math.min(blockers.length, order.length);
+   if (!n) return null;
+   let bestAt = 0, best = -1;
+@@ -3865,19 +4574,36 @@ export function leaderChainPlan(m, ps, chosen, base) {
+   const plan = new LayoutPlan(), taken = new Set();
+   const put = (p, key, dir) => { plan.set(p.uid, key); plan.dirs.set(p.uid, dir); taken.add(key); };
+   blockers.slice(0, n).forEach((p, i) => put(p, chain[i], facing(chain[i])));
+-  const want = new Set(chain);
++  // The tiles the other units aim at. Upstream: the chain's tiles, one each. Sturdy: a dealer — where the leader stands
++  // while the blocker of a chain tile holds it (caught ~0.7 tiles short: the route tile before it), a healer — that
++  // blocker's tile, both by the blocker's share of the hits the chain takes (the time the leader spends there).
++  const want = new Map(), wantHeal = new Map();
++  if (sturdy) {
++    const total = blockers.slice(0, n).reduce((s, p) => s + hits.get(p.uid), 0) || 1;
++    blockers.slice(0, n).forEach((p, i) => {
++      const w = n * hits.get(p.uid) / total;
++      const stand = lead.tiles[Math.max(0, lead.tiles.indexOf(chain[i]) - 1)];
++      want.set(stand, (want.get(stand) || 0) + w);
++      wantHeal.set(chain[i], w);
++    });
++  } else {
++    for (const k of chain) { want.set(k, 1); wantHeal.set(k, 1); }
++  }
++  const tie = sturdy ? 0.01 : 1;
+   for (const p of chosen) {
+     if (plan.has(p.uid)) continue;
+     const rec = recs.get(p.uid);
++    const aim = isHealer(rec) ? wantHeal : want;
+     let pick = null, score = -1;
+     if (rec) for (const [r, c] of legalTiles(deployMap, classOf(p))) {
+       const key = tileKey(r, c);
+       if (taken.has(key)) continue;
+       for (const dir of PLAN_DIRS) {
+         const u = unitOf(rec, key, r, c, dir, model);
+-        const hit = [...u.cover].filter((k) => want.has(k)).length;
++        let hit = 0;
++        for (const k of u.cover) hit += aim.get(k) || 0;
+         // ties keep the default layout's tile and facing
+-        const v = hit * 2 + (base.get(p.uid) === key && planDir(base, p.uid) === dir ? 1 : 0);
++        const v = hit * 2 + (base.get(p.uid) === key && planDir(base, p.uid) === dir ? tie : 0);
+         if (v > score) { score = v; pick = [key, dir]; }
+       }
+     }
+@@ -4315,6 +5041,8 @@ export function itemTarget(m, ps, item, ctx = context(m, ps), usePlan = true) {
+   const gd = ps?.gd || m.gd;
+   const rec = gd.item(item.id);
+   if (!rec) return null;
++  // GarrisonAI sp-gym-u (SP_MODEL_EQUIP=all): the policy places this item; the gym asks the rule only as the fallback
++  if (ps?._spModelItem && ps._spModelItem(rec)) return null;
+   const planned = usePlan ? advisorPlan(m, ps)?.items : null;
+   if (planContains(m, planned?.keep, item.id)) return null;
+   const equip = planned?.equip?.find(e => e.id === item.id);
+@@ -4370,9 +5098,13 @@ export function itemTarget(m, ps, item, ctx = context(m, ps), usePlan = true) {
+     case 'char_chess_transformation_equip':
+       return cellTarget(m, ps, ctx);
+     case 'use_equip_reward_special_goods_char_chess': {
++      // GarrisonAI sp-gym-u (SP_MODEL_EQUIP): the policy decides who wears it; the gym asks this rule only as the fallback
++      if (ps?._spModelPager) return null;
+       // §37.69: the 杰西卡 seat's 寻呼模块 goes on the member most likely to bring a missing one (none owned: it waits)
+       const h = pagerPlan(m, ps);
+       if (h) return pagerCarrier(m, ps, h);
++      const aimed = pagerWanted(m, ps, owned);   // 2026-12-09 probe, off unless SP_PAGER_WANT
++      if (aimed) return aimed;
+     }
+     // falls through
+     case 'use_equip_reward_char_chess_bond_layer':
+@@ -4472,6 +5204,7 @@ export function equipItems(m, ps) {
+   // §37.41: a 变形同构体 goes where its granted bond gains most (morphPlan, with the bond item the plan names); without such a
+   // carrier it waits for a focus whose top tier needs it (topAboveCap), else the usual target below takes it
+   for (const morph of ps.itemCards().filter((p) => isMorph(gd, p))) {
++    if (ps?._spModelItem && ps._spModelItem(gd.item(morph.id))) continue;   // GarrisonAI sp-gym-u: the policy's 转职
+     const mctx = context(m, ps);
+     // §37.43 [ASSUMED]: with such a focus 缪尔赛思 takes its bond item and the 变形同构体 wherever she stands (one slot, two
+     // members of the focus) — morphPlan only looks at the current lineup, which she is rarely in before her conversion
+@@ -4854,3 +5587,9 @@ export function botUseCommand(m, ps, battleMarks = false) {
+   }
+   return !!ps.useCommand(view.effectId, target).ok;
+ }
++
++// sp-gym (local): the prep preamble pieces, for an environment that lets a policy shop before the legacy layout.
++export { selfPlan as _spSelfPlan, pagerUse as _spPagerUse };
++
++// GarrisonAI probes: one Final Assault / Hidden Core candidate's battle options for any set of pieces (item_value.mjs).
++export const _gaiBossOpts = (m, ps, byUid, plan) => bossCandidateOpts(m, ps, byUid, plan);
+diff --git a/server/match/gaiPlaceFeat.js b/server/match/gaiPlaceFeat.js
+new file mode 100644
+index 0000000..47fd7af
+--- /dev/null
++++ b/server/match/gaiPlaceFeat.js
+@@ -0,0 +1,131 @@
++// place_feat.mjs — what the placement model sees of a fight and a layout, and its forward pass (training export, tests, the match).
++// The operators' stacking conditions are inputs of their own (the user, 2026-12-07: placement has to follow how each operator stacks).
++// placeFight(env, spec, tiles): env = { data, fieldModel, isBoss, rotateOffset, loadoutRecord, resolveRecordLoadout, attackRangeGrid }
++export const DIRS = ['RIGHT', 'UP', 'DOWN', 'LEFT'];
++const BASE = { r0: 9, c0: 2, rows: 4, cols: 9 }, NT = 36;
++export const S = 40, P = 34, R = 8, GL = 200, NID = 160;
++const ti = (r, c) => (r >= 9 && r <= 12 && c >= 2 && c <= 10 ? (r - 9) * 9 + (c - 2) : -1);
++const h32 = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0; return h; };
++const lg = (x) => Math.log1p(Math.max(0, Number(x) || 0));
++let ids = null;
++/** Operators by charId (sorted: the same table everywhere). */
++export function idTable(data) {
++  if (!ids) ids = new Map([...new Set(Object.values(data.chess).map((c) => c.charId))].sort().map((k, i) => [k, i + 1]));
++  return ids;
++}
++const num = (re, t) => { const m = re.exec(t); return m ? Number(m[1]) : 0; };
++/** How an operator stacks: the kinds of its 特质, layers a time, cap, and what share of it goes to 盟约 that are active. */
++function stackOf(data, c, bonds) {
++  const f = new Float32Array(13);
++  for (const id of c.garrisonIds || []) {
++    const t = String(data.garrisons[id]?.desc || '').replace(/<[^>]+>/g, ''), on = data.garrisons[id]?.eventType;
++    if (!/层/.test(t)) continue;
++    if (on === 'IN_BATTLE') {
++      if (/范围内每有.*击倒/.test(t)) f[0] = 1;
++      else if (/击倒一名敌人/.test(t)) f[1] = 1;
++      if (/部署时使|被击倒时/.test(t)) f[2] = 1;
++      if (/开启技能时使/.test(t)) f[3] = 1;
++      if (/陷入|进入|爆发/.test(t)) f[4] = 1;
++      f[8] += num(/层数\+(\d+)/, t) / 5; f[9] += num(/至多叠加(\d+)层/, t) / 20;
++    }
++    if (/每叠加\d+层/.test(t)) f[5] = 1;
++    if (/身前|身后/.test(t)) f[6] = 1;
++    if (/周围/.test(t)) f[7] = 1;
++    if (on === 'SERVER_GAIN') f[10] = num(/层数\+(\d+)/, t) / 5;
++    const named = Object.values(data.bonds).filter((b) => t.includes(`【${b.name}】`));
++    if (named.length) f[11] = named.filter((b) => bonds[b.bondId ?? b.id]?.active).length / named.length;
++    else if (/自身(所属|已激活)/.test(t)) f[11] = (c.bonds || []).filter((b) => bonds[b]?.active).length / Math.max(1, (c.bonds || []).length);
++  }
++  if (c.name === '铃兰') f[12] = c.isGolden ? 2 : 1;
++  return f;
++}
++export function placeFight(env, spec, tiles) {
++  const { data } = env, pl = spec.players[0], boss = env.isBoss(spec);
++  const gd = { enemy: (k) => data.enemies[k] || null };
++  const wave = { templateId: spec.waveId || 'w', routes: spec.routes, spawns: spec.spawns };
++  const m = { round: spec.round, stageId: spec.stageId, stage: data.stages[spec.stageId], gd, wave: boss ? null : wave, bossGroupOf: () => (boss ? { wave, side: 'L' } : null) };
++  const fm = env.fieldModel(m, { gd }, false), body = boss ? env.fieldModel(m, { gd }, true).lead : null;
++  // the enemies' time on every tile: ground, ground HP, air, how far along the way, the leader
++  const at = new Map(), cell = (k) => { let a = at.get(k); if (!a) at.set(k, a = [0, 0, 0, 0, 0]); return a; };
++  let tg = 1e-6, th = 1e-6, tf = 1e-6, tl = 1e-6;
++  for (const rt of fm.routes) rt.tiles.forEach((k, i) => {
++    const a = cell(k), w = rt.n * rt.tileTime, q = (i + 1) / rt.tiles.length;
++    if (rt.fly) { a[2] += w; tf += w; } else { a[0] += w; tg += w; a[1] += w * rt.hp; th += w * rt.hp; a[3] += w * q; }
++    if (!rt.fly && rt.dwell > 0 && !body) { const z = rt.tileTime + (i < 2 ? rt.dwell : 0); a[4] += z; tl += z; }
++  });
++  if (body) { for (const k of body.tiles) cell(k)[4] = 1; tl = 1; }
++  const units = pl.units.filter((x) => x.kind !== 'token'), n = units.length, cls = new Map(tiles), table = idTable(data);
++  const id = new Int32Array(n), st = new Float32Array(n * S), gain = new Float32Array(n), lisa = new Uint8Array(n);
++  const inv = pl.bonds.investShip, mul = inv?.active ? (inv.layers >= 100 ? 3 : 2) : 1;
++  const pre = []; // per unit: placement → { v: features, cover: Uint8Array(36) }
++  units.forEach((x, i) => {
++    const c = data.chess[x.chessId]; let rec = c, grid = c.rangeGrid;
++    try { rec = env.loadoutRecord(c, env.resolveRecordLoadout(c, { skillIndex: x.skillIndex, moduleId: x.moduleId })); const g = env.attackRangeGrid(rec); if (g?.length) grid = g; } catch { /* the preset */ }
++    if (!grid?.length) grid = [[0, 0], [0, 1]];
++    const s = rec?.stats || c.stats || {}, heal = c.dmgType === 'heal' || c.attackKind === 'heal', o = i * S;
++    let add = 0;
++    for (const g of c.garrisonIds || []) { const q = data.garrisons[g]; if (q?.bbStr?.key === 'act1autochess_gar_eff_attrByBond') add += (Number(q.bb?.atk) || 0) * Math.floor(String(q.bbStr.bond_id || '').split(',').reduce((z, b) => z + (Number(pl.bonds[b.trim()]?.layers) || 0), 0) / Math.max(1, Number(q.bb?.divide_num) || 1)); }
++    id[i] = Math.min(NID - 1, table.get(c.charId) || 0);
++    gain[i] = (c.name === '忍冬' ? (c.isGolden ? 18 : 9) : c.name === '拉普兰德' ? (c.isGolden ? 6 : 3) : 0) * mul; lisa[i] = c.name === '铃兰' ? (c.isGolden ? 2 : 1) : 0;
++    const dps = heal ? 0 : (s.atk || 0) * (1 + add) / Math.max(0.2, (s.bat || 1) * 100 / Math.max(20, s.aspd || 100));
++    st.set([c.isGolden ? 1 : 0, c.tier / 6, lg(s.atk) / 8, lg(s.maxHp) / 10, (s.def || 0) / 1000, (s.res || 0) / 100, (s.blockCnt || 0) / 3, c.position === 'RANGED' ? 1 : 0, heal ? 1 : 0, c.canHitFly ? 1 : 0,
++      c.dmgType === 'arts' ? 1 : 0, lg(dps) / 8, add / 3, x.skillIndex === 0 ? 1 : 0, x.skillIndex === 1 ? 1 : 0, x.skillIndex === 2 ? 1 : 0, x.moduleId ? 1 : 0, (x.items || []).length / 2, (s.respawnTime || 0) / 70, (s.cost || 0) / 30,
++      grid.length / 20, pl.units.some((q) => q.kind === 'token' && q.ownerUid === x.uid) ? 1 : 0, (c.bonds || []).includes('siracusaShip') ? 1 : 0, (c.bonds || []).includes('swiftShip') ? 1 : 0, (c.bonds || []).includes('raidShip') ? 1 : 0, (c.bonds || []).filter((b) => pl.bonds[b]?.active).length / 2, gain[i] / 20], o);
++    st.set(stackOf(data, c, pl.bonds), o + 27);
++    const cache = new Map();
++    pre.push((code) => {
++      let e = cache.get(code); if (e) return e;
++      const t = code >> 2, d = code & 3, r = 9 + Math.floor(t / 9), col = 2 + (t % 9), v = new Float32Array(P), cover = new Uint8Array(NT);
++      v[Math.floor(t / 9)] = 1; v[4 + (t % 9)] = 1; v[13 + d] = 1;
++      const a = at.get(`${r},${col}`);
++      if (a) { v[17] = a[0] / tg * 10; v[18] = a[0] > 0 ? a[3] / a[0] : 0; v[19] = a[0] > 0 ? 1 : 0; v[20] = a[2] / tf * 10; }
++      v[21] = cls.get(`${r},${col}`) === 'ranged' ? 1 : 0;
++      let g = 0, hp = 0, pr = 0, f = 0, l = 0, k = 0;
++      for (const [dr, dc] of grid) {
++        const [x1, y1] = env.rotateOffset(dr, dc, DIRS[d]), q = ti(r + x1, col + y1), b = at.get(`${r + x1},${col + y1}`);
++        if (q >= 0) cover[q] = 1;
++        if (b) { g += b[0]; hp += b[1]; pr += b[3]; f += b[2]; l += b[4]; if (b[0] > 0) k++; }
++      }
++      v[22] = g / tg * 3; v[23] = hp / th * 3; v[24] = g > 0 ? pr / g : 0; v[25] = f / tf * 3; v[26] = Math.min(1, l / tl); v[27] = k / 8;
++      const front = [1, 2].map((z) => { const [x1, y1] = env.rotateOffset(0, z, DIRS[d]); return ti(r + x1, col + y1); }), [bx, by] = env.rotateOffset(0, -1, DIRS[d]);
++      e = { v, cover, t, r, c: col, front, back: ti(r + bx, col + by), road: a && a[0] > 0 ? a[3] / a[0] : -1 };
++      cache.set(code, e); return e;
++    });
++  });
++  const gl = new Float32Array(GL), lp = Number(spec.lp ?? 0);
++  gl.set([spec.round / 15, lp / 20, (Number(spec.timeLimit) || 0) / 240, boss ? 0 : 1, spec.kind === 'boss' ? 1 : 0, spec.kind === 'hidden' ? 1 : 0, n / 8, mul / 3, lg(spec.boss?.poolMax) / 16, Number(spec.modeId?.replace(/\D/g, '')) / 20, body ? 1 : 0]);
++  let cnt = 0, hp = 0, df = 0, rs = 0, ak = 0, fly = 0, mx = 0, sp = 0, ar = 0;
++  for (const s of spec.spawns) {
++    const e = data.enemies[s.enemyKey]; if (!e?.stats || s.tag === 'part') continue;
++    const k = Math.max(1, s.count || 1), z = e.stats, H = (spec.enemyOverrides?.[s.enemyKey]?.stats?.maxHp ?? z.maxHp) * (s.mods?.hpMul || 1), A = z.atk * (s.mods?.atkMul || 1);
++    cnt += k; hp += H * k; df += z.def * H * k; rs += z.res * H * k; ak += A * k; mx = Math.max(mx, H); sp += z.moveSpeed * (s.mods?.speedMul || 1) * k;
++    if (z.motion === 'FLY' || spec.routes[s.routeIndex]?.motion === 'FLY') fly += k; if (z.dmgType === 'arts') ar += k;
++    gl[106 + (h32(s.enemyKey) % 64)] += Math.min(2, k / 5);
++  }
++  cnt ||= 1; hp ||= 1;
++  gl.set([lg(cnt) / 5, lg(hp) / 15, df / hp / 1000, rs / hp / 100, lg(ak / cnt) / 8, fly / cnt, lg(mx) / 14, sp / cnt / 2, ar / cnt, spec.routes.length / 10, lg(hp / cnt) / 12], 11);
++  Object.keys(data.bonds).sort().forEach((b, i) => { const q = pl.bonds[b]; if (i < 28 && q) { gl[22 + i * 3] = q.active ? 1 : 0; gl[23 + i * 3] = lg(q.layers) / 6; gl[24 + i * 3] = (q.tier || 0) / 3; } });
++  gl[170 + (h32(String(spec.stageId)) % 14)] = 1; gl[184 + (h32(String(spec.bossId || (boss ? 'b' : 'none'))) % 16)] = boss ? 1 : 0;
++  /** Codes (tile index * 4 + dir per unit) → placement features (n × P) and relations (n × n × R). */
++  const layout = (codes, pf = new Float32Array(n * P), rel = new Float32Array(n * n * R)) => {
++    pf.fill(0); rel.fill(0);
++    const e = codes.map((c, i) => pre[i](c)), who = new Int8Array(NT).fill(-1);
++    for (let i = 0; i < n; i++) who[e[i].t] = i;
++    for (let i = 0; i < n; i++) {
++      const a = e[i], o = i * P; pf.set(a.v, o);
++      let near4 = 0, near8 = 0, seen = 0;
++      for (let j = 0; j < n; j++) {
++        const b = e[j], q = (i * n + j) * R, dr = Math.abs(a.r - b.r), dc = Math.abs(a.c - b.c);
++        let both = 0; for (let t = 0; t < NT; t++) both += a.cover[t] & b.cover[t];
++        rel[q] = a.cover[b.t]; rel[q + 1] = a.front[0] === b.t ? 1 : 0; rel[q + 2] = a.front[1] === b.t ? 1 : 0; rel[q + 3] = a.back === b.t ? 1 : 0;
++        rel[q + 4] = dr <= 1 && dc <= 1 ? 1 : 0; rel[q + 5] = (dr + dc) / 8; rel[q + 6] = a.road >= 0 && b.road >= 0 ? b.road - a.road : 0; rel[q + 7] = both / 8;
++        if (i !== j) { if (dr + dc === 1) near4++; if (dr <= 1 && dc <= 1) near8++; if (a.cover[b.t]) seen++; }
++      }
++      const f0 = a.front[0] >= 0 ? who[a.front[0]] : -1, f1 = a.front[1] >= 0 ? who[a.front[1]] : -1;
++      pf[o + 28] = near4 / 4; pf[o + 29] = near8 / 8; pf[o + 30] = seen / 8; pf[o + 31] = f0 >= 0 ? 1 : 0;
++      pf[o + 32] = lisa[i] ? ((f0 >= 0 ? gain[f0] : 0) + (lisa[i] > 1 && f1 >= 0 ? gain[f1] : 0)) / 20 : 0; pf[o + 33] = f0 >= 0 ? gain[f0] / 20 : 0;
++    }
++    return { pf, rel };
++  };
++  return { n, id, st, gl, units, layout };
++}
+\ No newline at end of file
+diff --git a/server/match/gaiPlaceNet.js b/server/match/gaiPlaceNet.js
+new file mode 100644
+index 0000000..c7eaf6e
+--- /dev/null
++++ b/server/match/gaiPlaceNet.js
+@@ -0,0 +1,97 @@
++// place_net.mjs — the placement model's forward pass in plain JS (place_train.py export), and the layout search it guides. 2026-12-07.
++export function loadNet(json) {
++  const w = {};
++  for (const [k, v] of Object.entries(json.w)) { const b = Buffer.from(v.data, 'base64'); w[k] = new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length)); }
++  return { ...json, w };
++}
++/** y = W x + b over `rows` rows. */
++function lin(W, b, x, rows, I, O, out) {
++  const O4 = O - (O % 4);
++  for (let r = 0; r < rows; r++) {
++    const p = r * I, z = r * O;
++    for (let o = 0; o < O4; o += 4) {   // four outputs a pass: half the loads
++      let s0 = 0, s1 = 0, s2 = 0, s3 = 0, q0 = o * I, q1 = q0 + I, q2 = q1 + I, q3 = q2 + I;
++      for (let i = 0; i < I; i++) { const v = x[p + i]; if (v === 0) continue; s0 += W[q0 + i] * v; s1 += W[q1 + i] * v; s2 += W[q2 + i] * v; s3 += W[q3 + i] * v; }
++      out[z + o] = s0 + (b ? b[o] : 0); out[z + o + 1] = s1 + (b ? b[o + 1] : 0); out[z + o + 2] = s2 + (b ? b[o + 2] : 0); out[z + o + 3] = s3 + (b ? b[o + 3] : 0);
++    }
++    for (let o = O4; o < O; o++) { let s = b ? b[o] : 0; const q = o * I; for (let i = 0; i < I; i++) s += W[q + i] * x[p + i]; out[z + o] = s; }
++  }
++  return out;
++}
++function norm(g, b, x, rows, d, out) {
++  for (let r = 0; r < rows; r++) {
++    let m = 0, v = 0; const o = r * d;
++    for (let i = 0; i < d; i++) m += x[o + i]; m /= d;
++    for (let i = 0; i < d; i++) v += (x[o + i] - m) ** 2;
++    const s = 1 / Math.sqrt(v / d + 1e-5);
++    for (let i = 0; i < d; i++) out[o + i] = (x[o + i] - m) * s * g[i] + b[i];
++  }
++  return out;
++}
++const relu = (x) => { for (let i = 0; i < x.length; i++) if (x[i] < 0) x[i] = 0; return x; };
++/** The model bound to one fight (place_feat.mjs placeFight): codes → [value / 10, log leaks, layers / 10, deaths / 5, time / 100, win logit]. */
++export function scorer(net, q) {
++  const { w, d, layers: L, heads: H, S, P, R, G } = net, n = q.n, N = n + 1, E = w['emb.weight'].length / 160, hd = d / H, I = E + S + P;
++  const g = relu(lin(w['g1.weight'], w['g1.bias'], q.gl, 1, G, d, new Float32Array(d))), g2 = lin(w['g2.weight'], w['g2.bias'], g, 1, d, d, new Float32Array(d)), g3 = lin(w['g3.weight'], w['g3.bias'], g, 1, d, d, new Float32Array(d));
++  // what does not change with the layout is added up once
++  const u1 = w['u1.weight'], D = 2 * d, base = new Float32Array(n * D);
++  for (let i = 0; i < n; i++) for (let o = 0; o < D; o++) {
++    let s = w['u1.bias'][o]; const r = o * I;
++    for (let e = 0; e < E; e++) s += u1[r + e] * w['emb.weight'][q.id[i] * E + e];
++    for (let e = 0; e < S; e++) s += u1[r + E + e] * q.st[i * S + e];
++    base[i * D + o] = s;
++  }
++  const h = new Float32Array(n * D), x = new Float32Array(N * d), y = new Float32Array(N * d), t = new Float32Array(N * d), qkv = new Float32Array(N * 3 * d), ff = new Float32Array(N * D), rb = new Float32Array(n * n * 2 * H), a = new Float32Array(N), pf = new Float32Array(n * P), rel = new Float32Array(n * n * R), un = new Float32Array(n * d);
++  return (codes) => {
++    q.layout(codes, pf, rel);
++    for (let i = 0; i < n; i++) for (let o = 0; o < D; o++) { let s = base[i * D + o]; const r = o * I + E + S, p = i * P; for (let e = 0; e < P; e++) s += u1[r + e] * pf[p + e]; h[i * D + o] = s > 0 ? s : 0; }
++    lin(w['u2.weight'], w['u2.bias'], h, n, D, d, un);
++    x.set(g2, 0); for (let i = 0; i < n; i++) for (let o = 0; o < d; o++) x[(i + 1) * d + o] = un[i * d + o] + g3[o];
++    for (let l = 0; l < L; l++) {
++      norm(w[`n1.${l}.weight`], w[`n1.${l}.bias`], x, N, d, y);
++      lin(w[`qkv.${l}.weight`], w[`qkv.${l}.bias`], y, N, d, 3 * d, qkv);
++      lin(w[`rb.${l}.weight`], null, rel, n * n, R, 2 * H, rb);
++      t.fill(0);
++      for (let i = 0; i < N; i++) for (let k = 0; k < H; k++) {
++        let mx = -Infinity; const qi = i * 3 * d + k * hd;
++        for (let j = 0; j < N; j++) { let s = 0; const kj = j * 3 * d + d + k * hd; for (let e = 0; e < hd; e++) s += qkv[qi + e] * qkv[kj + e]; s /= Math.sqrt(hd); if (i && j) s += rb[((i - 1) * n + j - 1) * 2 * H + k]; a[j] = s; if (s > mx) mx = s; }
++        let z = 0; for (let j = 0; j < N; j++) z += a[j] = Math.exp(a[j] - mx);
++        for (let j = 0; j < N; j++) { const c = a[j] / z + (i && j ? 0.1 * rb[((i - 1) * n + j - 1) * 2 * H + H + k] : 0), vj = j * 3 * d + 2 * d + k * hd, o = i * d + k * hd; for (let e = 0; e < hd; e++) t[o + e] += c * qkv[vj + e]; }
++      }
++      lin(w[`o.${l}.weight`], w[`o.${l}.bias`], t, N, d, d, y); for (let i = 0; i < x.length; i++) x[i] += y[i];
++      norm(w[`n2.${l}.weight`], w[`n2.${l}.bias`], x, N, d, y);
++      lin(w[`f2.${l}.weight`], w[`f2.${l}.bias`], relu(lin(w[`f1.${l}.weight`], w[`f1.${l}.bias`], y, N, d, D, ff)), N, D, d, t); for (let i = 0; i < x.length; i++) x[i] += t[i];
++    }
++    norm(w['nf.weight'], w['nf.bias'], x, N, d, y);
++    const c = new Float32Array(D); for (let o = 0; o < d; o++) { c[o] = y[o]; let s = 0; for (let i = 1; i < N; i++) s += y[i * d + o]; c[d + o] = s / n; }
++    return lin(w['head.weight'], w['head.bias'], c, 1, D, 6, new Float32Array(6));
++  };
++}
++/**
++ * Layouts the model likes best near `start` (codes): hill climbs over every single move (tile and facing, swapping with the piece
++ * there), from the start and from kicked copies; `want` results that differ in at least two units. legal[i]: Set of tile indexes.
++ */
++export function propose(score, start, legal, { want = 6, evals = 1200, rnd = Math.random, blocked = new Set() } = {}) {
++  const n = start.length, pool = new Map(); let used = 0;
++  const val = (c) => { const k = c.join(); let v = pool.get(k)?.v; if (v == null) { v = score(c)[0]; used++; pool.set(k, { c: c.slice(), v }); } return v; };
++  const move = (c, i, t, d) => {
++    const from = c[i] >> 2, j = c.findIndex((q, k) => k !== i && (q >> 2) === t);
++    if (blocked.has(t) || (j >= 0 && !legal[j].has(from))) return null;
++    const o = c.slice(); if (j >= 0) o[j] = from * 4 + (c[j] & 3); o[i] = t * 4 + d; return o;
++  };
++  const any = (c) => { const i = Math.floor(rnd() * n), l = [...legal[i]]; return move(c, i, rnd() < 0.2 ? c[i] >> 2 : l[Math.floor(rnd() * l.length)], Math.floor(rnd() * 4)); };
++  val(start);
++  for (let k = 0, dry = 0; used < evals && dry < 4; k++) {   // dry: climbs that met nothing new (a small lineup has few layouts)
++    const u0 = used;
++    let c = start.slice(); for (let z = 0; z < (k % 3) * 2; z++) c = any(c) || c;
++    let v = val(c), stale = 0;
++    while (stale < 60 && used < evals) { const o = any(c); if (!o) { stale++; continue; } const x = val(o); if (x > v) { c = o; v = x; stale = 0; } else stale++; }
++    dry = used - u0 < 8 ? dry + 1 : 0;
++  }
++  const out = [];
++  for (const e of [...pool.values()].sort((a, b) => b.v - a.v)) {
++    if (out.length >= want) break;
++    if ([start, ...out.map((o) => o.c)].every((o) => o.reduce((s, q, i) => s + (q !== e.c[i] ? 1 : 0), 0) >= (out.length < want / 2 ? 1 : 2))) out.push(e);
++  }
++  return out;
++}
+\ No newline at end of file
+diff --git a/server/sim/content/kits/ops/op-vvana.js b/server/sim/content/kits/ops/op-vvana.js
+index ef50ccb..f5667df 100644
+--- a/server/sim/content/kits/ops/op-vvana.js
++++ b/server/sim/content/kits/ops/op-vvana.js
+@@ -14,7 +14,11 @@
+ //   "※于任意非本模组特性的伤害的输出伤害时触发"; vvana_e_002_trait: ON_OUTPUT_DAMAGE, not its own damage, the target in its FIRE
+ //   爆发冷却 → ELEMENT damage ep_damage_ratio × ATK): every damage instance she outputs on an enemy holding the `burnBurst` lock
+ //   (docs/SIM.md §3) — at the output (the `hit` step, before the target's dodge / cancel) — adds ep_damage_ratio × ATK
+-//   元素伤害. Stage 3: 燃烛施明's 灼燃损伤 (below).
++//   元素伤害. Stage 3: 燃烛施明's 灼燃损伤 (below). The rider is attack type ADDITION [ASSUMED, as the riders of 棘刺
++//   LOR-X, 斩业星熊's module, 玛恩纳, 仇白]: the riders that follow every non-ADDITION damage of their carrier — 奥术 (arcaneRider),
++//   卡西米尔, 伊比利亚骨刺刀 — then leave it alone. As a BUFF-type dot (until 2026-12-12) it was answered by them, and their
++//   hits (her damage, not this trait's) brought the next rider: with the 骨刺刀 nested to MAX_HOOK_DEPTH (boss fights
++//   of 1–7 s), with 奥术 deferred a tick at a time for the whole 10 s 爆发冷却 — hundreds of riders a second, no error.
+ // - Module AFT-Y “最后一行”: trait "自身阻挡的敌人受到10%的法术脆弱效果" (trait bb damage_scale 1.1; vvana_equip_2_*: weak[magic]
+ //   to every blockee): the 法术脆弱 status (同名效果取最高) on each enemy she blocks, renewed every 0.2 s for 0.3 s (as 史尔特尔's
+ //   AFT-Y). Stage 3: 散华 27 %, 2 layers (below).
+@@ -268,7 +272,8 @@ export default {
+           battle.on('hit', (c) => {
+             const t = c.target;
+             if (c.source !== unit || !t || t.side !== 'enemy' || tagged(c.dmg, AFTD_TAG) || !hasHp(t) || !t.findBuff('burnBurst')) return;
+-            battle.dealDamage(unit, t, { amount: unit.s.atk * er, type: 'elemental', element: 'burn', canDodge: false, tags: [AFTD_TAG, 'dot'] });
++            // ADDITION (header): no 奥术 / 卡西米尔 / 骨刺刀 rider answers it, so they cannot feed this trait without end
++            battle.dealDamage(unit, t, { amount: unit.s.atk * er, type: 'elemental', element: 'burn', canDodge: false, attackType: 'ADDITION', tags: [AFTD_TAG, 'dot'] });
+           }, { owner: unit, priority: OUTPUT_PRIORITY });
+         }
+         // AFT-Y: 自身阻挡的敌人受到10%的法术脆弱效果
+diff --git a/server/sim/content/regulation-bosses.js b/server/sim/content/regulation-bosses.js
+index f74b3c4..2620909 100644
+--- a/server/sim/content/regulation-bosses.js
++++ b/server/sim/content/regulation-bosses.js
+@@ -371,6 +371,11 @@ function pickByHp(b, enemy, maxTarget, batch) {
+   return picked;
+ }
+ 
++// GarrisonAI (2026-12-06): SP_EVADE_TIMED=1 — 假想敌：茧's 伪装 starts once per step of lost HP (the first time its HP is
++// below 75% / 50% / 25%) and runs out after Evade.duration, as PRTS describes it ("生命值首次低于75%/50%/25%时，获得15秒
++// 50%/80%物理/法术伤害闪避（不可叠加）"). Upstream puts the state on again on every tick and every hit once the first step
++// is passed, which keeps it for the rest of the fight. Without the variable: as upstream.
++const EVADE_TIMED = typeof process !== 'undefined' && !!Number(process.env?.SP_EVADE_TIMED || 0);
+ function refreshEvade(b, e, ab) {
+   const ratio = tv(ab, 'Evade.hp_ratio', 0.25);
+   const prob = tv(ab, 'Evade.prob', 0);
+@@ -378,6 +383,11 @@ function refreshEvade(b, e, ab) {
+   if (!(ratio > 0) || !(prob > 0)) return;
+   const steps = Math.floor((1 - e.hpRatio) / ratio + 1e-9);
+   if (steps <= 0) return;
++  if (EVADE_TIMED) {
++    if (!e.mem) e.mem = {};
++    if (steps <= (e.mem.regEvadeSteps || 0)) return;
++    e.mem.regEvadeSteps = steps;
++  }
+   b.addBuff(e, { key: 'reg:evade', duration: dur, refresh: 'replace', mods: { dodgePhys: prob, dodgeArts: prob } });
+ }
+ 
+diff --git a/server/sim/rehearsal.js b/server/sim/rehearsal.js
+index c6dd68e..8b0bb05 100644
+--- a/server/sim/rehearsal.js
++++ b/server/sim/rehearsal.js
+@@ -24,6 +24,8 @@ export const rehearsalCap = (timeLimit) => Math.ceil(((Number(timeLimit) || 60)
+  * candidate early (one that leaks more can still deal more). Solo 终极 1–320 with the body candidates: 52.0 → 55.9 %.
+  */
+ export const FA_LEAK_SECONDS = 150;
++/** GarrisonAI: the most the next prep's layers count in a won Final Assault rehearsal (0.1: 24 s), and the leaks SP_POS_LEAK may trade. */
++const FAST_BONUS = 0.1, LEAKS_TRADED = 1;
+ 
+ /** A boss field's battle (Final Assault or Hidden Core): its rehearsal ranks leader damage first. */
+ const bossField = (battle) => !!battle && (battle.kind === 'boss' || battle.kind === 'hidden');
+@@ -49,14 +51,38 @@ export class RehearsalScore {
+     this.boss = -Infinity;
+     this.gain = -Infinity;
+     this.score = -Infinity;
++    /** GarrisonAI SP_POS_MORE: layers per candidate that its positions bring outside the battle (null: none) */
++    this.bonus = null;
++    /**
++     * GarrisonAI SP_BOSS_FAST (0: off): game seconds a boss field is rehearsed for. Upstream counts every boss rehearsal that
++     * empties the pool alike (leader damage = the whole pool), and the tie goes to the most kills — the slowest fight: of a
++     * 29 s and a 207 s kill it took the second (seed 201, both 贝洛内 idle). With it a won one is worth the time left as well.
++     */
++    this.fast = 0;
++    this.value = -Infinity;
++    /** SP_POS_TWIN at the Final Assault: value of a layer the positions bring at the next prep (at most FAST_BONUS in all). */
++    this.layerValue = 0;
++    /** SP_POS_LEAK, normal rounds: the layers one counted leak is worth (0: leaks first, as upstream). */
++    this.leakLayers = 0;
+   }
+ 
++  /** SP_BOSS_FAST: the pool's share dealt less a leak's cost, and for an emptied pool the share of the time left. */
++  fastValue(battle, boss, leaks) {
++    const pool = battle.sharedBoss, max = Number(pool?.maxHp) || 0;
++    const won = !!pool && Number(pool.hp) <= 0;
++    return (max > 0 ? Math.min(1, boss / max) : 0) * Math.max(0, 1 - leaks / FA_LEAK_SECONDS) + (won ? Math.max(0, 1 - (Number(battle.time) || 0) / this.fast) : 0);
++  }
++
++  bonusOf(i) { return this.bonus ? Number(this.bonus[i]) || 0 : 0; }
++
+   /**
+    * Whether a running candidate can still win: its counted leaks do not exceed the best finished one's. The early stop
+    * the server's rehearsal always had (a candidate beaten here is not scored).
+    */
+   alive(battle) {
+-    if (bossField(battle)) return true;
++    // (SP_BOSS_FAST: one that could not be faster than the best any more is stopped: its pool emptied now, with no leak, is worth less)
++    if (bossField(battle)) return !(this.fast > 0 && this.value >= 1 && 1 + (this.layerValue > 0 ? FAST_BONUS : 0) + Math.max(0, 1 - (Number(battle.time) || 0) / this.fast) <= this.value);
++    if (this.leakLayers > 0) return !(this.leaks < Infinity && rehearsalLeaks(battle, this.playerId) > this.leaks + LEAKS_TRADED);
+     return !(this.leaks < Infinity && rehearsalLeaks(battle, this.playerId) > this.leaks);
+   }
+ 
+@@ -78,7 +104,13 @@ export class RehearsalScore {
+     const boss = Math.max(0, Number(pp.bossDamage) || 0);
+     const score = -leaks * 1000 + (pp.killed || 0) - candidateIndex * 0.01;
+     // §37.37: the layers the battle gained (its 特质 and bonds, `layerGains`) break a leak and leader-damage tie
+-    const gain = Object.values(pp.layerGains || {}).reduce((s, n) => s + (Number(n) || 0), 0);
++    const gain = Object.values(pp.layerGains || {}).reduce((s, n) => s + (Number(n) || 0), 0) + (this.bonus ? Number(this.bonus[candidateIndex]) || 0 : 0);
++    if (this.fast > 0 && bossField(battle)) {
++      const v = this.fastValue(battle, boss, leaks) + (boss >= (Number(battle.sharedBoss?.maxHp) || Infinity) * 0.999 ? Math.min(FAST_BONUS, this.layerValue * this.bonusOf(candidateIndex)) : 0);
++      if (v <= this.value + 1e-9) return false;
++      this.value = v; this.score = score; this.leaks = leaks; this.boss = boss; this.gain = gain; this.index = candidateIndex;
++      return true;
++    }
+     if (bossField(battle) && this.leaks < Infinity && (boss > 0 || this.boss > 0)) {
+       const value = boss * Math.max(0, 1 - leaks / FA_LEAK_SECONDS), best = this.boss * Math.max(0, 1 - this.leaks / FA_LEAK_SECONDS);
+       if (Math.abs(value - best) > 1e-6) {
+@@ -91,6 +123,13 @@ export class RehearsalScore {
+         return true;
+       }
+     }
++    // SP_POS_LEAK: a normal round's layers against its leaks (at most LEAKS_TRADED more than the fewest seen)
++    if (this.leakLayers > 0 && !bossField(battle) && this.leaks < Infinity && leaks !== this.leaks) {
++      const d = (gain - this.gain) - this.leakLayers * (leaks - this.leaks);
++      if (!(leaks > this.leaks ? d > 0 && leaks - this.leaks <= LEAKS_TRADED : d >= 0)) return false;
++      this.score = score; this.leaks = leaks; this.boss = boss; this.gain = gain; this.index = candidateIndex;
++      return true;
++    }
+     const better = leaks < this.leaks
+       || (leaks === this.leaks && boss > this.boss)
+       || (leaks === this.leaks && boss === this.boss && gain > this.gain)
+@@ -126,7 +165,7 @@ export class RehearsalRun {
+    * @param {number} cap ticks per candidate ({@link rehearsalCap})
+    * @param {{ onError?: (e: Error, index: number) => void, stage?: number, tickBudget?: number }} [opts] a factory that throws is reported and skipped
+    */
+-  constructor(candidates, playerId, cap, { onError = null, stage = 0, tickBudget = 0 } = {}) {
++  constructor(candidates, playerId, cap, { onError = null, stage = 0, tickBudget = 0, bonus = null, fast = 0, layerValue = 0, leakLayers = 0 } = {}) {
+     this.candidates = candidates;
+     this.cap = cap;
+     if (!Number.isInteger(stage) || stage < 0 || stage > 8
+@@ -138,6 +177,10 @@ export class RehearsalRun {
+     this.zeroComplete = false;
+     this.stopReason = null;
+     this.score = new RehearsalScore(playerId);
++    this.score.bonus = bonus;
++    this.score.fast = Number(fast) > 0 ? cap / 30 : 0;
++    this.score.layerValue = Number(layerValue) || 0;
++    this.score.leakLayers = Number(leakLayers) || 0;
+     this.onError = onError;
+     this.index = 0;
+     this.ticks = 0;

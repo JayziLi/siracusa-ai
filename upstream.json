@@ -113,10 +113,5 @@
   "url": "https://raw.githubusercontent.com/Archettto/alpha-ark/393a6cae23bc9e83455260c50568ac8325348459/training/econ/versions/v3_1_1/full/vocab.json",
   "to": "econ/versions/v3_1_1/full/vocab.json",
   "sha256": "ce87e41ddfaeb39729cf972c4d293b4b73d4248c85b316d6c35b4fade92a0b16"
- },
- {
-  "url": "https://github.com/Archettto/alpha-ark/releases/download/v0.3.0/placement-v0.1.0.genrs",
-  "to": "placement-v0.1.0.genrs",
-  "sha256": "5f449997f31c390c1328ca00ab5b4b262f62efa0a02b05f505e9ab26c34a1c7b"
  }
 ]

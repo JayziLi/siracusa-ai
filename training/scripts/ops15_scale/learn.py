@@ -66,16 +66,26 @@ class Config:
     front: str = ''                 # D50, engine_v4 only: the last round whose placement is mended so that 铃兰 stands behind whom she should: '14'; '' = never
     diy: str = ''                   # D54, engine_v5: 'none' = nobody is brought in the 自选编队 (the user's rule since 2026-12-18); '' = v042's own choice for an AI seat
     foes: str = ''                  # D60, engine_v5: the enemies' buffs round by round (SH_ENEMY_BUFFS), a file relative to the project: the real game's; '' = v042's table, which is far weaker
+    place: str = ''                 # D64: a second placement model (.genrs) for the normal rounds, relative to the project; leader and core keep the usual one; '' = the usual one everywhere
+    lead: str = ''                  # D69: a placement model (.genrs) for the leader's and the core's round, relative to the project; '' = the usual one
+    core_as: str = ''               # D65: the hidden core that R15's placement is told of in place of the real one, which nobody sees in the real game: 'boss_15'; '' = the real one
     backend: str = 'torch'          # or engine()'s name: the same steps by rust_gain/fast_update.py, in the very version that the name gives
     until: int = 0                  # training games after which the run ends although its clock (`total`) goes on: a branch of another run; 0: total
+    tries: float = 0.               # D76, engine_v5_fork: the chance of every decision of a training game that any type of candidate, all alike, and any one of it is taken
+    trust: tuple = (0, 0, 1.)       # … what the advantage of such a decision counts: nothing up to the first of these rounds, the third number from the second on
     note: str = ''
 
     def __post_init__(self):
+        self.trust = tuple(self.trust)
+        assert not self.tries or 'fork' in self.engine and self.ahead and self.target == 'gae' and not self.coremean
         self.p, self.means, self.weigh = (tuple(float(x) for x in v) for v in (self.p, self.means, self.weigh))
         assert not self.refresh or self.means and self.kl
         assert not self.front or 'engine_v4' in self.engine or 'engine_v5' in self.engine       # an older engine would not know the switch, and say nothing
         assert self.diy in ('', 'none') and (not self.diy or 'engine_v5' in self.engine)
         assert not self.foes or 'engine_v5' in self.engine and (c.ROOT/self.foes).is_file()
+        assert not self.place or self.place.endswith('.genrs') and (c.ROOT/self.place).is_file()
+        assert not self.lead or self.lead.endswith('.genrs') and (c.ROOT/self.lead).is_file() and self.place     # alone it would serve the normal rounds too
+        assert not self.core_as or 'blind' in self.engine       # another engine would not know the switch, and say nothing
         assert len(self.weigh) in (0, 15) and (self.known == 'core+rehearsal') == bool(self.rehearse) and not (self.coremean and self.known)
         self.reward = {**dict(sira=SIRA, lead=LEAD).get(self.reward.get('kind'), RACE), **self.reward}
 
@@ -196,13 +206,14 @@ class Learner:
             known = self.stack.rows(b, alone)
             value = self.stack.values(b, alone, mc, known)
             self.stack.learn(b, alone, mc, known)
-        raw = gae(b, rg, cfg.lam, b.core_mean(self.net) if cfg.coremean else None, cfg.across, value, pay0, by)
+        tried = getattr(b, 'tried', None)           # decisions taken at random (Config.tries)
+        raw = gae(b, rg, cfg.lam, b.core_mean(self.net) if cfg.coremean else None, cfg.across, value, pay0, by, tried)
         calls = self.calls(b, raw, rg+pay, player.suzuran if player else self.head)
         if first:
             with torch.no_grad():
                 self.rescale(self.head.value, self.head(*calls[:2])[1].cpu().numpy(), calls[5].cpu().numpy())
         # the net learns from its own values: what the stack knows beyond them would only be noise to it
-        target = mc if cfg.target == 'mc' else gae(b, rg, cfg.lam if cfg.tlam is None else cfg.tlam, value=alone, pay=pay0, by=by)+alone
+        target = mc if cfg.target == 'mc' else gae(b, rg, cfg.lam if cfg.tlam is None else cfg.tlam, value=alone, pay=pay0, by=by, cut=tried)+alone
         spread = float(mc.std())+1e-6
         put = lambda x: torch.as_tensor(x, dtype=torch.float32, device=b.dev)
         adv, ret = put((raw-raw.mean())/(raw.std()+1e-6)), put(target)
@@ -210,6 +221,9 @@ class Learner:
             adv = adv*w.clamp(max=2.)
         if cfg.weigh:
             adv = adv*put(np.array(cfg.weigh)[b.rnd-1])
+        if tried is not None:
+            lo, hi, k = cfg.trust
+            adv = adv*put(np.where(tried, k*min(1., max(0., (self.round-lo)/max(1, hi-lo))), 1.))
         hold, up, ref = self.ref is not None and cfg.kl, self.up, None
         if up:
             up.spread = spread

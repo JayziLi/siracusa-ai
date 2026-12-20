@@ -3,3 +3,10 @@
 *.gz binary
 *.bin binary
 engine/vendor/** linguist-vendored
+*.patch -text
+*.mjs text eol=lf
+*.cmd text eol=crlf
+*.pt binary
+*.genrs binary
+*.npz binary
+*.png binary

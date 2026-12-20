@@ -1,3 +1,6 @@
 third_party/
 engine/target/
 __pycache__/
+live/v042/
+live/downloads/
+live/run/

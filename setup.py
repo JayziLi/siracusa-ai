@@ -2,7 +2,7 @@
 
     python setup.py
 
-包括复刻版 Stronghold-Protocol v0.4.2 的游戏数据、AlphaArk 的数值表和实机敌人强化表，以及它的站位模型。地址和指纹写在 upstream.json。"""
+包括复刻版 Stronghold-Protocol v0.4.2 的游戏数据、AlphaArk 的数值表和实机敌人强化表。地址和指纹写在 upstream.json。"""
 import hashlib, json, urllib.request
 from pathlib import Path
 HERE = Path(__file__).resolve().parent

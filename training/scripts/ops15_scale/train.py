@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import numpy as np
 import torch
 import common as c
-import data, learn, evalr
+import data, learn, evalr, fork
 import gain_policy as gp
 from common import HOME, OPS15, read, save, stamp
 
@@ -63,7 +63,7 @@ def power(z):
 
 def switches(cfg):
     """What the engine is told beyond its usual settings."""
-    return {k: v for k, v in (('OPS15_FRONT', cfg.front), ('OPS15_DIY', cfg.diy), ('SH_ENEMY_BUFFS', str(c.ROOT/cfg.foes) if cfg.foes else '')) if v} or None
+    return {k: v for k, v in (('OPS15_FRONT', cfg.front), ('OPS15_DIY', cfg.diy), ('SH_ENEMY_BUFFS', str(c.ROOT/cfg.foes) if cfg.foes else ''), ('ECON_GEN_RS_NORMAL', str(c.ROOT/cfg.place) if cfg.place else ''), ('ECON_GEN_RS', str(c.ROOT/cfg.lead) if cfg.lead else ''), ('OPS15_CORE_AS', cfg.core_as)) if v} or None
 
 
 class Run:
@@ -201,7 +201,7 @@ class Run:
             return None
         seeds = c.seeds('train', cfg.games, cfg.seed0+games)
         self.cpu.load_state_dict(w)         # the arena takes a copy
-        q = arena.submit(seeds, self.cpu, cfg.p, cfg.temp)
+        q = fork.submit(arena, list(zip(seeds, fork.tickets(cfg, games))), self.cpu, cfg.p, cfg.temp) if cfg.tries else arena.submit(seeds, self.cpu, cfg.p, cfg.temp)
         self.cpu.load_state_dict(weights(self.net))
 
         def gather():
@@ -248,6 +248,8 @@ class Run:
                     b = data.sample(a, self.cpu, cfg.p, c.seeds('train', cfg.games, cfg.seed0+self.games), cfg.temp, alive=alive, store=self.stores[0])
                 if cfg.blind:
                     data.untold(b)
+                if cfg.tries:
+                    fork.mark(b, fork.tickets(cfg, self.games))
                 t1 = time.monotonic()
                 r = self.learner.update(b, np.random.default_rng([cfg.seed0, self.round]), self.player)
                 if cfg.blind:
@@ -266,6 +268,10 @@ class Run:
                     row['pastGames'] = [[g['seed'], g['past'][:5]] for g in b.z if g['past']][:20]       # which ones, for a look afterwards
                 try:
                     row['casts'] = data.casts(b)
+                    if cfg.tries:
+                        row['tries'] = fork.tried(b, cfg.reward)
+                    if cfg.reward.get('mix') is not None:
+                        row['open'] = data.opened(b.z, data.faded(cfg.reward, self.round-1))
                     if self.round % 10 == 0:
                         row['late'] = data.late(b)
                     if cfg.reward.get('dash') or self.round % 10 == 0:
