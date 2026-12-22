@@ -36,15 +36,18 @@ class MemoryPlay:
     _dec = None                 # the connection for which the book has been looked at
     _page, _page_at, _tapped, _searched = None, 0., 0., 0
     _down, _told, _rescan = None, False, 0.
+    _linked = _fighting = False                 # a connection that is alive has been found; the last that memory told was a fight
     _solo = False               # this process itself has opened 个人模拟
-    _unknown = None
+    _unknown = _cards = None
+    _argued = 0, 0, 0           # (round of memory, round on the screen, how often memory was looked for again because of it)
     _fails, _last_fail = 0, 0.
     _held, _held_at = None, 0.
-    _synced = ()
+    _knocks, _knocked = 0, 0.                   # how often, and when last, the button of a lost server was tapped while memory was gone
+    _synced = _shown = ()                       # _shown: round, phase and since when memory has shown them
 
     # ------------------------------------------------------------------------------------------------ the loop
     def play_match(self):
-        self.g = self._dec = self._page = self._unknown = self._held = None
+        self.g = self._dec = self._page = self._unknown = self._held = self._cards = None
         self._fails, self._synced = 0, ()
         while True:
             try:
@@ -132,6 +135,12 @@ class MemoryPlay:
     def step(self):
         img = self.dev.shot()
         page, info = self.vis.detect_phase(img)                  # raises SyncTimeout
+        if page in ("result", "relogin"):                       # the end of the book hangs on it: one picture is not enough
+            self.dev.stop.sleep(.25)
+            img = self.dev.shot()
+            again, info = self.vis.detect_phase(img)
+            if again != page:
+                return
         if page == "result":
             return self.result(img, info)
         if page == "relogin":
@@ -140,12 +149,22 @@ class MemoryPlay:
             return self.opening_page(page, img)
         self._page = None
         if not self.connected(img, page):
+            self._knock(page)
             self.dev.stop.sleep(.3)
             return
+        self._knocks = 0
         self.mem.poll()
         st = self.mem.state
-        if st.phase not in (2, 3):
+        self._fighting = st.phase not in (2, 3)
+        if self._fighting:
             self._unknown = None
+            now = time.monotonic()
+            if self._shown[:2] != (st.round_num, st.phase):
+                self._shown = st.round_num, st.phase, now
+            elif now - self._shown[2] > 300:                    # no fight is that long: the client has lost the server, and its dialog is not recognised
+                self._shown = st.round_num, st.phase, now - 240
+                live.log("[网络恢复] 内存停在战斗里超过 5 分钟，点一下重新同步的位置")
+                self.dev.tap(*RESYNC, wait=1.)
             self.battle_frame(self.g, img)
             self.dev.stop.sleep(.25)
             return
@@ -155,14 +174,30 @@ class MemoryPlay:
             return
         self._settle_draft(g)
         if st.phase == 2:
-            if page == "tactical_choice":
+            self._cards = self._cards or time.monotonic()
+            if page == "tactical_choice" or time.monotonic() - self._cards > 12:         # memory says that the cards lie there
                 self.handle_tactical_choice(g)
                 self.moved_on()
+                self._cards = None
             else:
                 self.dev.stop.sleep(.1)
             return
+        self._cards = None
         self.prep(g)
         self.moved_on()
+
+    def _knock(self, page):
+        """Memory was lost in the middle of a match of this very process, and the screen shows nothing that is known: it may be a TIME_OUT that
+        is not recognised, and that one waits for a touch for ever. Three times at the most: somebody may have left the game instead. While a
+        connection lives there is no such dialog, and a fight goes on without memory: on 12-21 the client had connected again by itself in the
+        middle of round 14, and two touches went into the fight."""
+        now = time.monotonic()
+        if self._linked or self._down is None or now - self._down <= (60 if self._fighting else 12):
+            return
+        if page == "unknown" and self.g and not self.g.get("result") and now - self._knocked > 15 and self._knocks < 3:
+            self._knocks, self._knocked = self._knocks + 1, now
+            live.log(f"[网络恢复] 内存断开 {now - self._down:.0f} 秒，画面也认不出来，点一下重新同步的位置（{self._knocks}/3）")
+            self.dev.tap(*RESYNC, wait=1.)
 
     def _odd(self, rnd, shown, page):
         """Memory is ahead of the screen while a round opens, and the rest of an old game can lie in it. True: wait."""
@@ -170,12 +205,17 @@ class MemoryPlay:
         if page == "unknown" or page == "tactical_choice" and self.mem.state.phase == 3 or shown not in (None, rnd):
             self._unknown = self._unknown or now
             if shown not in (None, rnd) and now - self._unknown > 6:
+                key = rnd, shown
+                n = self._argued[2] if self._argued[:2] == key else 0
+                if n >= 3:                                      # found three times over, and always the same: it is the number that is misread
+                    return False
+                self._argued = *key, n + 1
                 live.log(f"[MEM] 内存是第 {rnd} 回合，画面是第 {shown} 回合，重新定位内存")
                 self._unknown = None
                 self.mem.reset_match(start_bg=True)
                 self._dec = None
                 return True
-            return now - self._unknown < (1.2 if page == "unknown" else 60.)
+            return now - self._unknown < (1.2 if page == "unknown" else 15.)
         self._unknown = None
         return False
 
@@ -183,12 +223,19 @@ class MemoryPlay:
     def connected(self, img, page):
         """Does memory tell this game from its opening to now? Nothing is touched before."""
         mem, now = self.mem, time.monotonic()
-        if not mem.ensure_attached():
+        self._linked = bool(mem.ensure_attached())
+        if not self._linked:
+            self._rescan = now                                  # the round gets its 15 s from the moment the connection is found, not from its loss
+            if self.g and not self.g.get("result"):
+                mem._scan_backoff = 0.                          # a match is waiting: look for it every 15 s, not ever more seldom
             return self._no_memory("内存未连接" if page != "unknown" else NO_GAME, now)
         if not mem.state.round_num:
             x = None
             if page == "prep":
                 x = resume.prep_on_screen(mem.dec, self.vis.digits.read(img, ROUND_BOX, dark=True), self.vis.digits.read(img, LP_BOX), self.vis.read_gold(img))
+                if x is None:
+                    book = self.g or self.load_state() or {}
+                    x = resume.prep_in_memory(mem.dec, self.vis.digits.read(img, LP_BOX), self.vis.read_gold(img), least=0 if book.get("result") else int(book.get("round_done", 0)))
             if x is None:
                 if self._down is not None and now - max(self._down, self._rescan) > 15:
                     self._rescan = now
@@ -232,6 +279,8 @@ class MemoryPlay:
             g = self._game()
         self.g, self._dec = g, self.mem.dec
         g["pid"] = self.mem.pid
+        if st.hidden_boss_id:                                   # for hidden_core() alone, should memory lose it on the way; never for anything else
+            g["core15"] = st.hidden_boss_id
         return g
 
     def _game(self):

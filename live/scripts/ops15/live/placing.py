@@ -117,9 +117,9 @@ def settle(hands, want, *, can, fixed=(), kits=None, swap=True, pause=lambda: No
             continue
         doubt = True
         missed[key] += 1
-        if kind == "swap":
-            swap = False
-        if missed[key] >= 3:
+        if missed[key] >= 3 and kind == "swap":             # 一次没做成可能只是没抓住；三次都不成，才算客户端不收互换
+            swap, missed[key] = False, 0
+        elif missed[key] >= 3:
             if to[:2] == want[uid][:2]:
                 return end(f"{uid} 连续 3 次没能放到 {to}", now)
             blocked.add(to[:2])                         # 让位用的空格不收，换一格

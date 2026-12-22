@@ -47,7 +47,7 @@ def condense(z):
             at[15].update(start=x['funds'], acts=x.get('acts'), where=[b[1:3] for b in x['board']], items=[b[3] for b in x['board']])
     path = [[x['r'], *data_way(x['bonds'])] for x in z['roundLog'] if 'bonds' in x]
     return dict(way=path, dash=[[x['r'], *data_dash(x['bonds'])] for x in z['roundLog'] if 'bonds' in x], mix=[[x['r'], *data_mix(x['bonds'])] for x in z['roundLog'] if 'bonds' in x], seed=z['seed'], hidden=bool(z['hiddenCore']), main=primary(z), main15=primary(z, 15), cleared=bool(z['cleared']), rounds=z['rounds'], boss=z['boss'],
-                core=z['hiddenBoss'], share=z.get('bossShare'), time=z.get('hiddenTime'), hp=z['hp'], off=z['off'], steps=z['decisions'], past=z.get('unitRows') or [], at=at,
+                core=z['hiddenBoss'], share=z.get('bossShare'), time=z.get('hiddenTime'), btime=z.get('bossTime'), hp=z['hp'], off=z['off'], steps=z['decisions'], past=z.get('unitRows') or [], at=at,
                 refreshes=z['stats']['refreshes'], merges=z['stats']['merges'], gain=[[x['r'], e['target']] for x in z['roundLog'] for e in x.get('gain') or [] if e.get('used') and e.get('target')])
 
 
@@ -115,6 +115,17 @@ def way(rows):
     return out
 
 
+def pace(rows):
+    """D83: how fast the bosses fall: of the won fights the seconds of the engine's clock (a fight's countdown ends at 240) at the fastest tenth,
+    the middle and the slowest tenth, and the geometric mean of the team's DPS as a multiple of what the countdown asks for."""
+    out = {}
+    for k, won, t in (('core', 'hidden', 'time'), ('leader', 'cleared', 'btime')):
+        x = sorted(r[t] for r in rows if r[won] and r.get(t))
+        if x:
+            out[k] = [*(round(x[int(q*(len(x)-1))], 1) for q in (.1, .5, .9)), round(math.exp(st.mean(math.log(240/max(1., v)) for v in x)), 3)]
+    return out
+
+
 def rate(k, n):
     """(percent, half width of the 95% interval)"""
     q = k/n
@@ -137,7 +148,7 @@ def report(rows):
                          lvl=round(st.mean(x['lvl'] for x in g), 2) if g else None, topIsMain=round(100*sum(x['top'] == MAIN for x in g)/max(1, len(g)), 1),
                          five=round(100*sum(x['members'] >= 5 for x in g)/max(1, len(g)), 1), tops=collections.Counter(x['top'] for x in g).most_common(5)),
                 **(dict(steady=count(steady), steadyRate=rate(count(steady), n), sixes=count(sixes), sixesRate=rate(count(sixes), n), led=way(rows)) if rows and 'way' in rows[0] else {}), real=count(real), realRate=rate(count(real), n), form=form(g), realCores={k: [sum(v), len(v), round(100*sum(v)/len(v), 1)] for k, v in sorted(sound.items())},
-                **(dict(swift=swift(rows)) if rows and 'dash' in rows[0] else {}),
+                **(dict(swift=swift(rows)) if rows and 'dash' in rows[0] else {}), pace=pace(rows),
                 trueJoint=rate(sum(joint(r) and 14 in r['at'] and r['at'][14]['top'] == MAIN for r in rows), n),
                 cores={k: [sum(v), len(v), round(100*sum(v)/len(v), 1)] for k, v in sorted(core.items())},
                 # the v042 chain cannot show a seat's 21st piece and stops when an action points at one; games where that came up
@@ -149,6 +160,7 @@ def line(name, m):
     f = m.get('form')
     sound = (f"持续领先联合 {m['steadyRate'][0]:5.1f}%±{m['steadyRate'][1]:.1f}  其中六叙 {m['sixesRate'][0]:.1f}%  " if m.get('steadyRate') else '')+f"真叙联合 {m['realRate'][0]:5.1f}%±{m['realRate'][1]:.1f}  六叙 {f['six']}%  叙占总层 {f['part']}%  " if f else ''
     return (f"{name:22s} n={m['n']} {sound}联合 {m['jointRate'][0]:5.1f}%±{m['jointRate'][1]:.1f}  隐秘 {m['hiddenRate'][0]:5.1f}%  为主 {m['mainRate'][0]:5.1f}%  首领 {m['clearedRate'][0]:5.1f}%"
+            + ''.join(f"  {t}用时 {m['pace'][k][1]}（DPS {m['pace'][k][3]} 倍）" for k, t in (('core', '核心'), ('leader', '首领')) if k in (m.get('pace') or {}))+
             f"  R14 叙层中位 {s['layers']} 人数 {s['members']} 叙最高 {s['topIsMain']}%  总层 {s['total']}"
             + (f"  迅捷合格胜 {m['swift']['fitRate'][0]}%  R14 迅捷激活 {m['swift']['rounds'][14][1]}%（{m['swift']['rounds'][14][3]} 层）  R12 投资人激活 {m['swift']['rounds'][12][4]}%" if 14 in (m.get('swift') or {}).get('rounds', {}) and 12 in m['swift']['rounds'] else ''))
 

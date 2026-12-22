@@ -11,6 +11,8 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import time as real_time
@@ -24,6 +26,7 @@ import memory_play                                                              
 from offline import quiet, serve, shared                                                                                                   # noqa: E402
 
 OUT = k.rt.RUN / "trial"
+NOTES = "布阵✗", "顶替", "反复放不上", "屏蔽该动作", "两次都没有生效", "没有完成", "重看局面", "误判放行", "解围", "原来算反了", "没有证实", "没有做成", "没有结果", "出错，自动重来", "等你处理", "重新定位内存", "召唤物✗", "未生效"
 
 
 def modules():
@@ -59,7 +62,7 @@ class Bench:
         a = self.a
         k.mem_state.MemStateSync = lambda log_fn=print, **q: k.Mem(client, log_fn)
         self.bridge._active_counters, self.bridge.last_front, self.bridge.game = {}, None, None
-        c = a.Controller(k.Dev(client), k.Vis(), self.bridge, self.cat, a.Focus(str(a.FOCUS), 20), a.Ops15Policy(self.hello, self.ask))
+        c = a.Controller(k.Dev(client), k.Vis(client), self.bridge, self.cat, a.Focus(str(a.FOCUS), 20), a.Ops15Policy(self.hello, self.ask))
         c.predict_fight = lambda *q, **w: None
         c.foresees = not os.environ.get("TRIAL_BLIND")
         return c
@@ -92,7 +95,7 @@ class Bench:
     def game(self, seed, trouble, opening):
         a, x = self.a, k.Trouble(**trouble)
         client = k.Client(self.world, seed, x, opening=opening)
-        self.time.c, client.clock.limit = client.clock, 1000. + 4 * 3600
+        self.time.c, client.clock.limit, client.tell = client.clock, 1000. + 2 * 3600, lambda q: a.live.log(q)
         with contextlib.suppress(FileNotFoundError):
             os.remove(a.live.STATE_FILE)
         stops, wrong, n, t0, prep, cost = [], [], collections.Counter(), real_time.time(), [], collections.defaultdict(list)
@@ -172,7 +175,7 @@ class Bench:
         if over is None:                               # the match process stands in the middle of a game
             self.world.close()
             self.world = k.World()
-        n["touches"] = client.touches
+        n["touches"], n["wrong answers of the eyes"] = client.touches, getattr(client, "lied", 0)
         return dict(seed=seed, cost={x: [len(q), round(1000 * sum(q) / len(q))] for x, q in cost.items()}, did=[(r, q) for _, r, by, q, ok in client.log if ok and by == "agent"], strays=client.strays, whole=why is None, why=why, result=res, over=over, stops=stops, wrong=wrong, count=dict(n), prep=[(r, round(t, 1), q) for r, t, q in prep],
                     minutes=round((client.clock.t - 1000) / 60, 1), sec=round(real_time.time() - t0, 1))
 
@@ -222,14 +225,20 @@ class Bench:
                             for f in (h, book):
                                 print(f"[{self.time.c.t - 1000:7.1f}]" if self.time.c else "", *q, file=f, flush=True)
                         a.live.log = log
-                        r = self.game(s, trouble, opening)
+                        t = trouble[s] if s in trouble else trouble
+                        r = self.game(s, t, opening)
+                        if t.get("lies"):
+                            r["lies"] = t["lies"]
                         book.close()
                     (self.folder.parent / f"game_{s}.json").write_text(json.dumps(r, ensure_ascii=False, indent=1, default=str), encoding="utf8")
-                    print(s, r["result"] if r["whole"] else "NOT WHOLE " + str(r["why"])[:200], f"round {r['over'] and r['over']['round']}", f"stops {len(r['stops'])}", f"wrong boards {len(r['wrong'])}", f"strays {len(r['strays'])}",
+                    print(s, *r.get("lies", ()), r["result"] if r["whole"] else "NOT WHOLE " + str(r["why"])[:200], f"round {r['over'] and r['over']['round']}", f"stops {len(r['stops'])}", f"wrong boards {len(r['wrong'])}", f"strays {len(r['strays'])}",
                           f"{r['minutes']} min of game in {r['sec']} s", flush=True)
             finally:
                 self.world.close()
                 bridge.close()
+
+
+SLOW = 300                  # s
 
 
 def report(name):
@@ -248,22 +257,38 @@ def report(name):
             print("  WRONG BOARD", r["seed"], json.dumps(w, ensure_ascii=False)[:300])
         for w in r["strays"][:2]:
             print("  NOT MEANT", r["seed"], json.dumps(w, ensure_ascii=False)[:300])
+    notes, own = collections.Counter(), collections.Counter()
+    for r in rs:
+        text = (OUT / name / f"log_{r['seed']}.txt").read_text(encoding="utf8")
+        own.update(x[:160] for x in re.findall(r"出错，自动重来 \d+\] (.*)", text) if "on purpose" not in x and "capture failed" not in x)
+        for q in NOTES:
+            notes[q] += text.count(q)
+    print("  in the logs: " + ", ".join(f"{a} {b}" for a, b in notes.items() if b))
+    for w, q in own.most_common(8):
+        print(f"  !!! ERROR OF THE PLAYER ITSELF {q:4d} x {w}")          # the main loop outlives it, so nothing else shows it (12-20: one in every fight, and all games "whole")
     for w, q in why.most_common(25):
         print(f"  {q:4d} x {w}")
     p = sorted(t for r in rs for _, t, _ in r["prep"])
     if p:
         print(f"  a prep takes {sum(p) / len(p):.1f} s on average, the longest {p[-1]:.0f} s; touches a game {n['touches'] / len(rs):.0f}")
     print("  " + ", ".join(f"{a} {b}" for a, b in sorted(n.items())))
+    slow = [(round(t), r["seed"], rnd) for r in rs for rnd, t, _ in r["prep"] if t > SLOW]
+    for t, seed, rnd in sorted(slow, reverse=True):
+        print(f"  !!! A PREP OF {t} s: seed {seed}, round {rnd}")                # as good as stuck, although the game is "whole" (12-21: 2082 s)
+    return not own and not slow and all(r["whole"] for r in rs)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("name")
     p.add_argument("second", nargs="?")
-    p.add_argument("--games", type=int, default=20)
+    p.add_argument("--games", type=int, help="20, or as many as a sweep needs")
     p.add_argument("--first", type=int, default=1)
     p.add_argument("--workers", type=int, default=2)
-    p.add_argument("--trouble", default="real", help="none, real, hard, or a json object on top of real")
+    p.add_argument("--trouble", default="real", help="none, real, hard, eyes (real, and one eye in twelve is wrong for a round), or a json object on top of real")
+    p.add_argument("--sweep", action="store_true", help="one game for every one of client.LIES, each wrong for the whole game")
+    p.add_argument("--pairs", action="store_true", help="every two of client.LIES at once, another two in every round")
+    p.add_argument("--light", action="store_true", help="without the layout model, when memory is short: the hands are what is tried here")
     p.add_argument("--seeds")
     o = p.parse_args()
     if o.name == "read":
@@ -272,14 +297,22 @@ if __name__ == "__main__":
     folder = OUT / o.name
     folder.mkdir(parents=True, exist_ok=True)
     if o.seeds:
-        t = dict(k.Trouble.REAL, **json.loads(o.trouble)) if o.trouble.startswith("{") else getattr(k.Trouble, o.trouble.upper())
-        Bench(folder).run([int(x) for x in o.seeds.split(",")], t, bool(t["opening"]))
+        t = dict(k.Trouble.REAL, **json.loads(o.trouble)) if o.trouble.startswith("{") else dict(k.Trouble.REAL, eyes=.08) if o.trouble == "eyes" else getattr(k.Trouble, o.trouble.upper())
+        each = {o.first + i: dict(t, lies=(q,), dialog=.006 if q == "dialog=0" else t["dialog"], bar_blind=0. if q == "bar=-1" else t["bar_blind"], confirm=.5 if q[:4] == "asks" else t["confirm"])
+                for i, q in enumerate(k.LIES)} if o.sweep else {}
+        t = dict(t, pairs=int(o.pairs), bar_blind=0. if o.pairs else t["bar_blind"])
+        Bench(folder).run([int(x) for x in o.seeds.split(",")], each or t, bool(t["opening"]))
         raise SystemExit
+    o.games = o.games or (len(k.LIES) if o.sweep else -(-len(k.PAIRS) // 15) if o.pairs else 20)
+    if o.light:                                     # 3 GB less: three servers of the layout model are not started
+        os.environ["OPS15_PLACES"] = "{}"
+        k.rt.START = 9.
     todo = [s for s in range(o.first, o.first + o.games) if not (folder / f"game_{s}.json").exists()]
     import agent
     k.rt.enough()
     with agent.models() as (hello, ask), serve(hello, ask):
-        bad = k.rt.look_after(lambda i: subprocess.Popen([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), o.name, "--trouble", o.trouble,
+        bad = k.rt.look_after(lambda i: subprocess.Popen([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), o.name, "--trouble", o.trouble, "--first", str(o.first), *(["--sweep"] if o.sweep else []), *(["--pairs"] if o.pairs else []),
                                                           "--seeds", ",".join(map(str, todo[i::o.workers]))]), min(o.workers, len(todo)))
-    report(o.name)
-    raise SystemExit(any(bad))
+    for q in folder.glob("run_*"):                  # the working files of the processes; what is worth reading is in log_ and game_
+        shutil.rmtree(q, ignore_errors=True)
+    raise SystemExit(not report(o.name) or any(bad))

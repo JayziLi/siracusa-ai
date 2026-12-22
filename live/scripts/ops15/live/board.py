@@ -3,6 +3,7 @@
 Every round of the loop looks in memory, does what is still missing, and looks again. It ends when memory shows exactly the plan: every
 operator on its tile with its facing, nobody else on the field. A tile that the client will not take is left out and the plan is made again."""
 import collections
+import time
 
 import live_agent as live
 import placing
@@ -15,7 +16,7 @@ ROUNDS = 12
 class BoardPlay:
     _plan = None            # want {uid: (row, col, dir)}, sold [uid], tokens, and for whom it was made
     _swap = True            # dragging one operator of the field onto another exchanges them (seen lit in green on 12-19, see placing.py)
-    _bench_swap = True      # the same from the bench: tried only when bench and field are both full
+    _bench_swap = True      # the same from the bench: tried only when bench and field are both full. Both are asked anew in every round
     _in_arrange = False
     _no_plan = 0, 0         # (round, how often no layout could be made)
 
@@ -186,7 +187,7 @@ class BoardPlay:
         self.layout(g)                          # asked with the simulator's tiles for those who were fielded; from here on the client's count
         g["fielded"] = None
         self.sync_mem_state(g)
-        self._in_arrange, self._refused = True, collections.Counter()
+        self._in_arrange, self._refused, self._swap, self._bench_swap = True, {}, True, True
         try:
             for n in range(1, ROUNDS + 1):
                 plan = self.layout(g)
@@ -240,17 +241,18 @@ class BoardPlay:
         return "" if self.stands() else "核对时站位又变了"
 
     def _shut(self, g, uid, cell):
-        """A tile that did not take this operator over and over is left out of the next plan: three in a round at the most, so that some
-        other trouble does not shut the whole map."""
-        self._refused[cell] += 1
+        """A tile that did not take this operator over and over is left out of the next plan: three in a round at the most. Only when other
+        drags have worked in the meantime: when none does, it is not the tile (R14 of 12-20 shut three good ones)."""
+        n, first = self._refused.get(cell, (0, time.monotonic()))
+        self._refused[cell] = n + 1, first
         key = f"{cell[0]},{cell[1]}"
-        if self._refused[cell] >= 2 and len(g["tmp_blocked"]) < 3 and key not in g["tmp_blocked"]:
+        if n + 1 >= (2 if self.hands.good > first else 4) and len(g["tmp_blocked"]) < 3 and key not in g["tmp_blocked"]:
             g["tmp_blocked"].append(key)
             live.log(f"[布阵] ({key}) 反复放不上 #{uid}，这回合不用这一格，重新问方案")
 
     def _people(self, g, want):
         """the right ones on the field, as far as possible already on their tiles"""
-        h, fails = self.hands, collections.Counter()
+        h, fails, shy = self.hands, collections.Counter(), 0
         for _ in range(3 * len(want) + 16):
             on = h.board()
             st = self.mem.state
@@ -290,7 +292,8 @@ class BoardPlay:
                     return self._stay(want, off, out, can)
                 if h.put(uid, *on[other][:2], want[uid][2]) != "ok":
                     h.pause()
-                    if uid not in h.board():
+                    shy += uid not in h.board()
+                    if shy >= 3:
                         self._bench_swap = False
                         live.log("[布阵] 场上和备战区都满，客户端不收备战区到场上的互换")
             elif off and out:

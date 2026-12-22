@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 import agent as a
+import check_desk
 import console
 from fixed_ui import FixedUI, SyncTimeout
 from hands import PANEL_AWAY, Hands, Hold, Redo, cell_of
@@ -42,7 +43,7 @@ def fake_hands(units=(), items=(), slots=(), **state):
                     units=list(units), hand_items=list(items), shop_slots=list(slots))
     mem = SimpleNamespace(state=st, poll=lambda: None, ready=True)
     vis.sync_timeout.return_value = vis.has_blue_hp_bar.return_value = vis.in_facing_mode.return_value = vis.submitting.return_value = False
-    vis.is_shop_open.return_value, vis.cancel_button.return_value, vis.dcam_needs_fit = True, None, False
+    vis.is_shop_open.return_value, vis.cancel_button.return_value = True, None
     vis.normal_xy.side_effect = lambda r, c: (1000 + c, 100 + r)
     vis.drag_xy.side_effect = lambda r, c: (2000 + c, 200 + r)
     vis.bench_xy.side_effect = lambda s: (3000 + s, 900)
@@ -51,7 +52,7 @@ def fake_hands(units=(), items=(), slots=(), **state):
     dev.shot.return_value = BLACK
     dev.wait_until.side_effect = lambda f, **k: (True, BLACK)
     dev.stop = SimpleNamespace(check=lambda: None, sleep=clock.sleep)
-    h = Hands(dev, vis, mem, lambda: True, lambda *q: None, lambda uid: set(), lambda: summons.listed(st))
+    h = Hands(dev, vis, mem, lambda: True, lambda *q: None, lambda: summons.listed(st))
     h.rnd, h.clock, h.drags, h.after = st.round_num, clock, [], lambda n: None      # after(n): what the client does when the finger goes up for the n-th time
     from_ = []
     dev.touch_down.side_effect = lambda x, y, **k: from_.append((x, y))
@@ -135,6 +136,8 @@ class SpeedTests(unittest.TestCase):
             ims = [np.full((90, 160, 3), k, np.uint8) for k in range(40)]
             self.assertEqual([x._save_png(im, f"{k}.png") for k, im in enumerate(ims)], [f"{k}.png" for k in range(40)])
             self.assertIsNone(x._save_png(None, "none.png"))
+            with patch.object(a.fast, "free_gb", lambda folder: 1.9):
+                self.assertIsNone(x._save_png(ims[0], "full.png"))       # 12-20: the disk was full, and the result of a game was not written
             x._pool.submit(lambda: None).result(timeout=20)
             self.assertTrue(all(np.array_equal(cv2.imread(f"{folder}/{k}.png"), im) for k, im in enumerate(ims)))
 
@@ -316,18 +319,22 @@ class MemoryActionUnitTests(unittest.TestCase):
             self.assertEqual(len(h.drags), drags)
             self.assertEqual(h.drags[0], ((5001, 600), (2005, 211)))
 
-    def test_an_item_that_is_not_in_hand_is_not_carried_to_anybody(self):
-        h, unit, item = self._with_item()
-        h.dev.wait_until.side_effect = lambda f, **k: (False, BLACK)
-        self.assertFalse(self._equip(h))
-        self.assertEqual([to for _, to in h.drags], [PANEL_AWAY] * 3)            # let go over nothing: not over him, and not over the one below
+    def test_memory_and_not_the_picture_tells_whether_an_item_is_put_on(self):
+        for works, drags in ((1, 1), (3, 3), (0, 3)):                             # 12-20: the picture said no 30 times with the item in hand
+            h, unit, item = self._with_item()
+            h.dev.wait_until.side_effect = AssertionError("the picture was asked")
+            h.vis.holding_equipment.side_effect = AssertionError("the picture was asked")
+            h.after = lambda k: h.mem.state.hand_items.clear() if k == works else None
+            self.assertEqual(self._equip(h), works > 0)
+            self.assertEqual([to for _, to in h.drags], [(2005, 211)] * drags)
 
     def test_an_item_whose_operator_is_gone_is_not_let_go_over_another_one(self):
         for gone, want in ((True, PANEL_AWAY), (False, None)):
             h, unit, item = self._with_item()
             over, up = [], h.dev.touch_up.side_effect
             h.dev.touch_up.side_effect = lambda: (over.append(h.dev.away), up())
-            h.dev.wait_until.side_effect = lambda f, **k: (gone and h.mem.state.units.clear(), (True, BLACK))[1]
+            path = h.dev.drag_path.side_effect
+            h.dev.drag_path.side_effect = lambda *q, **k: (path(*q, **k), gone and h.mem.state.units.clear())
             h.after = lambda k: None if gone else h.mem.state.hand_items.clear()
             self.assertEqual(self._equip(h), not gone)
             self.assertEqual(over[0], want)
@@ -396,7 +403,8 @@ class MemoryActionUnitTests(unittest.TestCase):
 
     def test_an_item_goes_where_memory_shows_the_operator_at_that_moment(self):
         h, unit, item = self._with_item()
-        h.dev.wait_until.side_effect = lambda f, **k: (setattr(unit, "pos", (3, 5)), (True, BLACK))[1]   # moved while the item is being picked up
+        path = h.dev.drag_path.side_effect
+        h.dev.drag_path.side_effect = lambda *q, **k: (path(*q, **k), setattr(unit, "pos", (3, 5)))      # moved while the item is being picked up
         h.after = lambda k: h.mem.state.hand_items.clear()
         self.assertTrue(self._equip(h))
         self.assertEqual(h.drags, [((5001, 600), (2005, 210))])
@@ -554,7 +562,137 @@ class HandsTests(unittest.TestCase):
         h = self._shop()
         with with_time(h):
             self.assertFalse(h.refresh())
-        self.assertEqual(h.dev.tap.call_count, 3)
+        self.assertEqual(sum(q.args != PANEL_AWAY for q in h.dev.tap.call_args_list), 3)
+
+    def test_what_lies_over_the_shop_goes_although_the_picture_shows_nothing(self):
+        from hands import CANCEL_READY, REFRESH_BTN, RESYNC, SHOP_HANDLE
+        for button, when in ((RESYNC, 3), (CANCEL_READY, 3), (SHOP_HANDLE, 6)):       # 12-20, offline: a TIME_OUT that was not recognised over a shop that was taken for open
+            h, gone = self._shop(), []
+
+            def tap(x, y, **k):
+                if (x, y) == button:
+                    gone.append(1)
+                if (x, y) == REFRESH_BTN and gone:
+                    h.mem.state.funds -= 1
+            h.dev.tap.side_effect = tap
+            with with_time(h):
+                said = [h.refresh() for _ in range(3)]
+            self.assertEqual(said, [False, when == 3, True])
+            self.assertEqual(h.stuck, 0)
+
+    def test_the_diamond_that_a_swipe_has_left_behind_is_cancelled(self):
+        """12-21, offline: a swipe that met no diamond took an operator along, and the way out was sought at another tile until the game was given up"""
+        from vision import DRAG_CX, DRAG_PITCH, DRAG_ROW_Y
+        for shift, stuck in ((0, 3), (-116, 6)):                             # the second one has landed on the next tile
+            h = self._shop()
+            h.vis.drag_xy.side_effect = lambda r, c: (int(DRAG_CX[r] + (c - 5) * DRAG_PITCH[r]), DRAG_ROW_Y[r])
+            x, y = h.vis.drag_xy(12, 8)
+            with with_time(h):
+                h.swipe(*h.vis.drag_xy(12, 6), "RIGHT")
+                h.let_go(*h.vis.drag_xy(10, 4), "RIGHT", lambda: False)      # and since then something else was tried somewhere else
+                h.stuck = stuck
+                h.free()
+            self.assertTrue(any(abs(q.args[0] - (x + shift - 196)) < 45 and abs(q.args[1] - (y - 195)) < 35 for q in h.dev.tap.call_args_list), (shift, h.dev.tap.call_args_list))
+            self.assertLess(h.dev.tap.call_count, 16)
+        h = self._shop()                                                     # and one that the picture shows, although the shop looks open
+        h.vis.cancel_button.return_value, h.stuck = (1137, 157), 3
+        with with_time(h):
+            h.free()
+        self.assertIn((1137, 157), [q.args for q in h.dev.tap.call_args_list])
+
+    def test_two_known_mistakes_that_take_turns_do_not_hold_the_game_up(self):
+        h, n = self._shop(), [0]                                             # 12-21, offline: 6 s before every gesture, for a whole prep
+        h.vis.is_shop_open.return_value = h.vis.is_shop_collapsed.return_value = False
+        h.vis.is_holding_unit.side_effect = lambda im: n.__setitem__(0, n[0] + 1) or n[0] % 3 == 0
+        h.vis.detect_phase.return_value = "unknown", {}
+        h.fresh, h.fooled = False, dict(holding=2, other=2)
+        began = h.clock.t
+        with with_time(h):
+            h.clear()
+        self.assertLess(h.clock.t - began, 1.)
+        h.dev.tap.assert_not_called()
+        h.fooled, h.passed, began = dict(holding=2), None, h.clock.t         # the other one is not known yet: it gets its time
+        with with_time(h):
+            h.clear()
+        self.assertGreater(h.clock.t - began, 2.)
+
+    def test_a_diamond_that_is_only_imagined_leaves_no_panel_behind(self):
+        h, panel = self._shop(), [False]                                     # 12-21, offline: every gesture of a whole prep went into the panel
+        h.vis.is_shop_open.return_value = h.vis.is_shop_collapsed.return_value = False
+        h.vis.cancel_button.return_value = 700, 400
+        h.dev.tap.side_effect = lambda x, y, **k: panel.__setitem__(0, not (x > 1300 and y < 300) if panel[0] else (x, y) == (700, 400))
+        with with_time(h):
+            h.clear()
+        self.assertFalse(panel[0])
+        self.assertLess(h.dev.tap.call_count, 6)
+
+    def test_a_fight_that_does_not_end_gets_the_button_of_the_lost_server(self):
+        m, clock = memory_play.MemoryPlay(), Clock()
+        m.mem, m.vis, m.dev, m.battle_frame, m.connected = Mock(), Mock(), Mock(stop=SimpleNamespace(check=lambda: None, sleep=clock.sleep)), Mock(), lambda *q: True
+        m.vis.detect_phase.return_value, m.g = ("battle", {}), {}
+        m.mem.state = SimpleNamespace(phase=4, round_num=15)
+        with patch.object(memory_play, "time", clock), patch.object(a.live, "log"):
+            taps = []
+            for _ in range(1500):
+                m.step()
+                taps.append(m.dev.tap.call_count)
+            self.assertEqual((taps[1190], taps[1210], taps[-1]), (0, 1, 2))        # after 5 minutes, then once a minute
+            m.mem.state.round_num = 1
+            for _ in range(1000):
+                m.step()
+            self.assertEqual(m.dev.tap.call_count, 2)
+
+    def test_a_lost_match_gets_three_touches_and_a_game_that_is_not_ours_none(self):
+        for book, page, want in (({"round_done": 4}, "unknown", 3), ({"round_done": 4}, "prep", 0), ({"result": "win"}, "unknown", 0), (None, "unknown", 0)):
+            m, clock = memory_play.MemoryPlay(), Clock()
+            m.vis, m.dev, m.connected, m.g, m._down = Mock(), Mock(stop=SimpleNamespace(check=lambda: None, sleep=clock.sleep)), lambda *q: False, book, clock.t
+            m.vis.detect_phase.return_value = page, {}
+            with patch.object(memory_play, "time", clock), patch.object(a.live, "log"):
+                for _ in range(400):
+                    m.step()
+                    if clock.t < 1012:
+                        m.dev.tap.assert_not_called()
+            self.assertEqual([q.args for q in m.dev.tap.call_args_list], [memory_play.RESYNC] * want)
+
+    def test_a_fight_is_not_touched_while_the_client_connects_again(self):
+        """12-21, round 14: connected again by itself, found after 17 s, told the round after 40 s; two touches went into the fight"""
+        for fighting, linked_at, first in ((True, 17, None), (True, None, 60), (False, 5, None), (False, None, 12)):
+            m, clock = memory_play.MemoryPlay(), Clock()
+            t0, taps = clock.t, []
+            m.vis, m.mem, m.alert, m.g, m._fighting = Mock(), Mock(), Mock(), {"round_done": 13}, fighting
+            m.dev = Mock(stop=SimpleNamespace(check=lambda: None, sleep=clock.sleep))
+            m.dev.tap.side_effect = lambda *q, **k: taps.append(clock.t - t0)
+            m.vis.detect_phase.return_value, m.mem.state.round_num = ("unknown", {}), 0
+            m.mem.ensure_attached.side_effect = lambda: linked_at is not None and clock.t - t0 >= linked_at
+            with patch.object(memory_play, "time", clock), patch.object(a.live, "log"):
+                while clock.t - t0 < 75:
+                    m.step()
+            if first is None:
+                self.assertEqual(taps, [])
+            else:
+                self.assertTrue(first < taps[0] < first + 2, taps)
+
+    def test_a_connection_just_found_is_not_thrown_away(self):
+        """12-21: the lobby had taken more than 15 s, and so the connection of the new game was dropped at once and looked for again: 44 s"""
+        m, clock = memory_play.MemoryPlay(), Clock()
+        t0, dropped = clock.t, []
+        m.mem, m.vis, m.alert = Mock(), Mock(), Mock()
+        m.mem.state.round_num = 0
+        m.mem.ensure_attached.side_effect = lambda: clock.t - t0 >= 16
+        m.mem.reset_match.side_effect = lambda **k: dropped.append(clock.t - t0)
+        with patch.object(memory_play, "time", clock), patch.object(a.live, "log"):
+            while clock.t - t0 < 40:
+                self.assertFalse(m.connected(None, "unknown"))
+                clock.sleep(.3)
+        self.assertTrue(31 <= dropped[0] < 32 and len(dropped) == 1, dropped)
+
+    def test_the_fight_does_not_begin_before_the_answer_to_the_last_swipe(self):
+        h = fake_hands()
+        with with_time(h):
+            h.swipe(500, 500, "RIGHT")
+            t, looked = h.clock.t, []
+            h.ready(lambda: looked.append(h.clock.t))
+        self.assertGreaterEqual(looked[0] - t, 1.2)
 
     def test_nothing_is_tapped_once_the_round_is_over_or_memory_is_gone(self):
         for change in (lambda h: setattr(h.mem.state, "phase", 4), lambda h: setattr(h.mem.state, "round_num", 6), lambda h: setattr(h, "live", lambda: False)):
@@ -652,11 +790,33 @@ class HandsTests(unittest.TestCase):
     def test_what_is_said_while_no_match_is_to_be_seen(self):
         for page, attached, word in (("unknown", False, "请打开游戏"), ("unknown", True, "请打开游戏"), ("prep", True, "随便买一张"), ("tactical_choice", True, "还没有本局"), ("prep", False, "未连接")):
             m = memory_play.MemoryPlay()
-            m.mem, m.vis, m.alert, said = Mock(), Mock(), Mock(), []
+            m.mem, m.vis, m.alert, m.load_state, said = Mock(), Mock(), Mock(), lambda: None, []
             m.mem.ensure_attached.return_value, m.mem.state.round_num = attached, 0
-            with patch.object(resume, "prep_on_screen", return_value=None), patch.object(a.live, "log", said.append):
+            with patch.object(resume, "prep_on_screen", return_value=None), patch.object(resume, "prep_in_memory", return_value=None), patch.object(a.live, "log", said.append):
                 self.assertFalse(m.connected(None, page))
             self.assertIn(word, said[0])
+
+    def test_a_prep_is_found_in_memory_when_the_screen_shows_no_number(self):
+        """round 15 shows ?? (12-20: the player waited there for ever)"""
+        st = SimpleNamespace(player_round=0, lp=0, funds=0)
+        bonds = bytes([0, 26]) + b"".join(bytes([0, 0, 0, 0, 0, k, 0]) for k in range(26))
+        block = lambda rnd, lp, gold: bytes(40) + bytes([1, 0, lp, rnd, 5, gold]) + bytes(9) + bonds + bytes(30)
+        dec = SimpleNamespace(state=st, cat=SimpleNamespace(num_to_bond=dict.fromkeys(range(26))), pending_sync=[(300, block(15, 13, 12))])
+        with patch.object(resume, "prep_on_screen", side_effect=lambda d, rnd, lp, gold: SimpleNamespace(units=[1], got=(rnd, lp, gold)) if (rnd, lp, gold) == (15, 13, 12) else None):
+            for q, want in ((dict(), True), (dict(lp=13, gold=12, least=14), True), (dict(lp=12), False), (dict(gold=11), False), (dict(least=16), False)):
+                x = resume.prep_in_memory(dec, **q)
+                self.assertEqual(x is not None and x.got == (15, 13, 12), want, q)
+            st.player_round, st.lp, st.funds, dec.pending_sync = 15, 13, 12, []
+            self.assertEqual(resume.prep_in_memory(dec, lp=13).got, (15, 13, 12))
+
+    def test_the_core_is_still_known_after_a_new_connection_in_round_15(self):
+        c = a.Controller.__new__(a.Controller)
+        c.mem = SimpleNamespace(state=SimpleNamespace(round_num=15, hidden_boss_id="", next_enemies=[]))
+        core = sorted(a.CORES)[0]
+        with patch.object(a.live, "log"):
+            for g, rnd, want in (({"core15": core}, 15, core), ({}, 15, None), ({"core15": core}, 14, None)):
+                c.g, c.mem.state.round_num = g, rnd
+                self.assertEqual(c.hidden_core(), want)
 
     def test_the_book_is_taken_up_only_for_its_own_game(self):
         from mumu_bridge.protocol import MatchState, UnitPiece
@@ -699,6 +859,105 @@ class HandsTests(unittest.TestCase):
         g = book({"7": [[10, 5, "RIGHT"], [9, 3, "RIGHT"]]})                 # merged into another one, which stands there now
         c.as_simulated(g)
         self.assertEqual(told(g), {1: [9, 3], 2: [11, 4]})
+
+
+class LeaderCameraTests(unittest.TestCase):
+    def test_the_bar_tells_the_side_and_without_one_it_is_the_right(self):
+        for bar in (1, -1, None):                           # 12-20: the green tiles were asked as well, and told the wrong side three times
+            h = fake_hands([], [])
+            v = h.vis
+            v.cam, v.dcam, v.boss_bar_side.side_effect = [0., 0.], [0., 0.], lambda img: bar
+            with with_time(h):
+                h.camera(14, a.Controller.boss_camera.__get__(SimpleNamespace(vis=v)))
+            self.assertEqual((v.cam[0], h.dev.touch_down.called), (56. * (bar or 1), False))
+            self.assertEqual(v.dcam[0] > 0, v.cam[0] > 0)
+
+    def _leader(self, truth, thought, late=False):
+        """operators in a leader round whose camera stands on the side truth; the player thinks thought. late: every answer comes one drag later"""
+        units = [SimpleNamespace(uid=k, on_board=True, pos=(3, c), facing=1, bench_slot=-1) for k, c in ((1, 4), (2, 5), (3, 8))]
+        h = fake_hands(units, round_num=14)
+        h.vis.cam, h.vis.dcam = [56. * thought, 0.], [27. * thought, 0.]
+        h.proven, h.tests, h.off, waiting, h.made = False, 0, 0, [], []
+
+        def put(uid, r, c, d, k):
+            """the finger meets the operator that is meant only with the camera on the right side"""
+            h.seen = BLACK
+            h.made.append((uid, d))
+            if h.vis.cam[0] * truth > 0:
+                waiting.append((uid, d))
+            if waiting and not (late and len(h.made) % 2):
+                u, e = waiting.pop(0)
+                h.unit(u).facing = ("UP", "RIGHT", "DOWN", "LEFT").index(e)
+            return "ok" if cell_of(h.unit(uid))[2] == d else "miss"
+        h._put = put
+        return h
+
+    def test_memory_tells_the_side_of_the_camera_however_late_its_answer_comes(self):
+        for truth in (1, -1):
+            for thought in (1, -1):
+                for late in (False, True):
+                    h = self._leader(truth, thought, late)
+                    with with_time(h):
+                        h.prove()
+                    self.assertEqual((h.proven, h.vis.cam[0], h.vis.dcam[0]), (True, 56. * truth, 27. * truth), (truth, thought, late))
+                    self.assertEqual({uid for uid, _ in h.made}, {3})                         # the one without a neighbour
+                    if not late:
+                        self.assertEqual(h.unit(3).facing, 1)                                 # and back again
+
+    def test_a_proven_camera_is_not_turned_round_by_drags_that_fail(self):
+        h = self._leader(1, 1)                              # 12-20, offline: it was turned 50 times in one prep, and an operator sold for his neighbour
+        with with_time(h):
+            h.prove()
+            n = len(h.made)
+            for _ in range(9):
+                h._side(1, {2: None})
+                h.prove(need=False)
+        self.assertEqual((h.vis.cam[0], len(h.made)), (56., n))
+
+    def test_the_bar_is_found_at_every_height(self):
+        from fixed_ui import FixedUI
+        for y in (400, 520, 538, 568):                      # the leaders of 12-18 to 12-20: 38%, 48%, 50% and 53% of the height
+            for x, side in ((1355, 1), (300, -1)):
+                img = np.full((1080, 1920, 3), 60, np.uint8)
+                img[y:y + 8, x:x + 279] = 40, 40, 200
+                self.assertEqual(FixedUI.boss_bar_side(img), side)
+                img[y:y + 8, x + 100:x + 180] = 60          # too short: red hair, a banner
+                self.assertIsNone(FixedUI.boss_bar_side(img))
+
+
+class ConnectionTests(unittest.TestCase):
+    """12-21: after the network had broken in round 12, two buffers of the match lay in memory, the dead one first"""
+
+    def _attach(self, grows):
+        from mumu_bridge import mem_reader as m
+        found = [SimpleNamespace(addr=1010 + 100 * i, sbuf_addr=i, ring_start=1000 + 100 * i, ring_size=100, write_off=50, is_midmatch=False) for i in range(len(grows))]
+        clock, looks = Clock(), []
+
+        def sbuf(raw, addr):
+            looks.append(addr)
+            off = 50 + (grows[addr] is not None and clock.monotonic() - began >= grows[addr])
+            return SimpleNamespace(sb_data=1000 + 100 * addr, sb_datalen=100, write_off=off)
+        began = clock.monotonic()
+        with patch.object(m, "scan_live_match_buffers", lambda pid: found), patch.object(m, "read_bytes", lambda *q: b""), patch.object(m, "_parse_valid_sbuf", sbuf), patch.object(resume, "time", clock):
+            t = resume.LiveTailer(pid=1)
+            return t.attach(wait_live_sec=.8), t, clock.monotonic() - began
+
+    def test_the_buffer_that_still_receives_is_taken_and_not_the_first(self):
+        c, t, took = self._attach([None, 2.9])
+        self.assertEqual((c.sbuf_addr, t.base_addr, t.sbuf_addr, t.ring_start, t.ring_off), (1, 1110, 1, 1100, 10))
+        self.assertLess(took, 3.2)
+
+    def test_one_buffer_that_receives_nothing_is_no_match(self):
+        c, t, took = self._attach([None])
+        self.assertIsNone(c)
+        self.assertIsNone(t.base_addr)
+        self.assertLess(took, 9)
+        self.assertIsNone(self._attach([])[0])
+
+    def test_the_player_reads_memory_with_it(self):
+        with patch.multiple(a, live=Mock(), pb=Mock(), audit=Mock(), mem_state=Mock()):
+            a.configure()
+            self.assertIs(a.mem_state.MuMuStreamTailer, resume.LiveTailer)
 
 
 class RoomTests(unittest.TestCase):
@@ -1364,6 +1623,10 @@ def run():
         unittest.defaultTestLoader.loadTestsFromTestCase(LedgerAndSummonTests),
         unittest.defaultTestLoader.loadTestsFromTestCase(HandsTests),
         unittest.defaultTestLoader.loadTestsFromTestCase(KeeperTests),
+        unittest.defaultTestLoader.loadTestsFromTestCase(RoomTests),
+        unittest.defaultTestLoader.loadTestsFromTestCase(LeaderCameraTests),
+        unittest.defaultTestLoader.loadTestsFromTestCase(ConnectionTests),
+        unittest.defaultTestLoader.loadTestsFromModule(check_desk),
     ])
     res = unittest.TextTestRunner(verbosity=2).run(suite)
     if not res.wasSuccessful():

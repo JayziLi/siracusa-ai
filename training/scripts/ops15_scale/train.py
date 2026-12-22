@@ -201,7 +201,7 @@ class Run:
             return None
         seeds = c.seeds('train', cfg.games, cfg.seed0+games)
         self.cpu.load_state_dict(w)         # the arena takes a copy
-        q = fork.submit(arena, list(zip(seeds, fork.tickets(cfg, games))), self.cpu, cfg.p, cfg.temp) if cfg.tries else arena.submit(seeds, self.cpu, cfg.p, cfg.temp)
+        q = fork.submit(arena, list(zip(seeds, fork.played(fork.tickets(cfg, games)))), self.cpu, cfg.p, cfg.temp) if cfg.tries else arena.submit(seeds, self.cpu, cfg.p, cfg.temp)
         self.cpu.load_state_dict(weights(self.net))
 
         def gather():

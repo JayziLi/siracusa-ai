@@ -21,7 +21,7 @@ MAIN = "siracusaShip"
 BAND = "band_gain"
 PROFILE = "铃兰 × 叙拉古 · 规程 20"
 
-DEFAULT_CKPT = ROOT / "../model/siracusa-x17.pt"
+DEFAULT_CKPT = ROOT / "../model/siracusa-v23.pt"
 PYTHON = os.environ.get("OPS15_PYTHON") or sys.executable.replace("pythonw.exe", "python.exe")      # the one that has torch
 DEFAULT_FRONT = "14"
 DEFAULT_BLIND = True
@@ -46,7 +46,7 @@ def room():
     return s.commit_free / 2 ** 30
 
 
-START, NEXT, KEEP = 12., 9., 6.     # GB that must be free: before offline games begin, for each further process, and while they run
+START, NEXT, KEEP = 12., 9.5, 8.    # GB that must be free: before offline games begin, for each further process, and while they run (8: the training asked for it on 12-20)
 
 
 def enough(free=room):
@@ -80,7 +80,7 @@ def read(path):
 def model_config():
     """Return active checkpoint & rule switches. Editable via model.json or env."""
     cfg = {
-        "name": "X17 · 叙拉古",
+        "name": "V23 · 叙拉古",
         "checkpoint": str(DEFAULT_CKPT),
         "front": DEFAULT_FRONT,
         "blind": DEFAULT_BLIND,

@@ -1,4 +1,4 @@
-"""重算随附的对局记录，或者让 X17 在引擎里再打一遍。
+"""重算随附的对局记录，或者让 V23 在引擎里再打一遍。
 
     python play.py check                        重算 evidence/ 里两份记录的胜率，不需要引擎
     python play.py run --games 64 --threads 8   再打一遍，敌人强度和实机相同
@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 HERE = Path(__file__).resolve().parent
 MAIN = 'siracusaShip'
-EVIDENCE = dict(unseen='x17_unseen.jsonl.gz', progress='x17_progress.jsonl.gz')
+EVIDENCE = dict(unseen='v23_unseen.jsonl.gz', progress='v23_progress.jsonl.gz')
 SAME = ('off', 'boss', 'core', 'hidden', 'cleared', 'rounds', 'way', 'dash')
 
 
@@ -49,7 +49,7 @@ def load(f):
 
 # ---- 对局
 def settings():
-    """X17 训练和评测用的规则开关。含义见 engine/ 的源码和 AlphaArk 的 README。"""
+    """V23 训练和评测用的规则开关。含义见 engine/ 的源码和 AlphaArk 的 README。"""
     d, t, m = HERE/'data', HERE/'third_party', HERE/'model/placement'
     on = dict(ECON_VERSION='act3autochess@V3_1_1', ECON_REAL=1, ECON_REAL_PICK='all', ECON_PHI=0, ECON_SALT=0, ECON_NOHUNT=1, ECON_PICK_METRIC='mean', ECON_REAL_RW=1, ECON_COMP=0,
               ECON_REAL_TB_MODE='linear', ECON_REAL_TB_FA=.5, ECON_REAL_TB_HC=.5, ECON_DIY=1, ECON_DIY_POOL='all', ECON_DIY_TIERS='5,6', ECON_MORPHFEAT=1, ECON_LINEUP14=1, ECON_GEN_MODE='b',
@@ -76,10 +76,10 @@ def condense(z):
 
 def games(exe, seeds, threads):
     """每个种子打一局，贪心决策，按完成的先后给出。"""
-    model = json.loads((HERE/'model/siracusa-x17.json').read_text(encoding='utf8'))
-    raw = (HERE/'model/siracusa-x17.bin').read_bytes()
+    model = json.loads((HERE/'model/siracusa-v23.json').read_text(encoding='utf8'))
+    raw = (HERE/'model/siracusa-v23.bin').read_bytes()
     if hashlib.sha256(raw).hexdigest() != model['sha256']:
-        raise SystemExit('model/siracusa-x17.bin 的指纹不对')
+        raise SystemExit('model/siracusa-v23.bin 的指纹不对')
     x = np.frombuffer(raw, '<f4')
     with subprocess.Popen([str(exe), 'serve', str(threads)], env=settings(), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         def send(head, body=b''):
@@ -96,8 +96,8 @@ def games(exe, seeds, threads):
                 raise SystemExit(f"引擎报错：{h.get('seed', '')} {h['why']}")
             return h
         assert answer()['op'] == 'ready'
-        send(dict(op='net', id='x17', bytes=x.nbytes, **model['spec']), x.tobytes())
-        send(dict(op='play', net='x17', prior=[0.], temp=None, jobs=[[i, s] for i, s in enumerate(seeds)]))
+        send(dict(op='net', id='v23', bytes=x.nbytes, **model['spec']), x.tobytes())
+        send(dict(op='play', net='v23', prior=[0.], temp=None, jobs=[[i, s] for i, s in enumerate(seeds)]))
         left = len(seeds)
         while left:
             h = answer()
@@ -118,7 +118,7 @@ def run(o):
         rows.append(g)
         print(f'\r{len(rows)}/{o.games}', end='', file=sys.stderr, flush=True)
     print(file=sys.stderr)
-    tell(f"X17，实机的敌人强度，种子 {first} 起", rows)
+    tell(f"V23，实机的敌人强度，种子 {first} 起", rows)
     same = [all(g[k] == known[g['seed']][k] for k in SAME) for g in rows if g['seed'] in known]
     if same:
         print(f'  和随附记录逐回合一致 {sum(same)}/{len(same)} 局')
@@ -126,7 +126,7 @@ def run(o):
 
 def check():
     a, b = load(EVIDENCE['unseen']), load(EVIDENCE['progress'])
-    tell('没见过的 4,096 个开局', a)
+    tell('没见过的 24,576 个开局', a)
     tell('训练期间反复用来看进度的 4,096 个开局（不参与训练）', b)
     tell('两批合计', a+b)
 

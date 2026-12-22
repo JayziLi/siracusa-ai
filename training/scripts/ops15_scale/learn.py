@@ -71,13 +71,16 @@ class Config:
     core_as: str = ''               # D65: the hidden core that R15's placement is told of in place of the real one, which nobody sees in the real game: 'boss_15'; '' = the real one
     backend: str = 'torch'          # or engine()'s name: the same steps by rust_gain/fast_update.py, in the very version that the name gives
     until: int = 0                  # training games after which the run ends although its clock (`total`) goes on: a branch of another run; 0: total
-    tries: float = 0.               # D76, engine_v5_fork: the chance of every decision of a training game that any type of candidate, all alike, and any one of it is taken
-    trust: tuple = (0, 0, 1.)       # … what the advantage of such a decision counts: nothing up to the first of these rounds, the third number from the second on
+    tries: float = 0.               # D76, engine_v5_fork: the share of the training games with one decision taken at random: any type of candidate that is there, all alike,
+                                    # and any one of it. As many more games are the control group: there the policy plays, and what the draw would have been is remembered (fork.tickets)
+    trust: tuple = (0, 0, 1.)       # … what such a decision's advantage counts: nothing up to the first of these rounds, the third number from the second on
+    far: float = 1.                 # … the decay of that advantage; 1 = the whole return that came after it
+    risk: dict = dataclasses.field(default_factory=dict)    # D89: risk.Risk's settings (lr, mb, share); needs known 'core+risk'. {} = none
     note: str = ''
 
     def __post_init__(self):
         self.trust = tuple(self.trust)
-        assert not self.tries or 'fork' in self.engine and self.ahead and self.target == 'gae' and not self.coremean
+        assert 0 <= self.tries <= .5 and (not self.tries or 'fork' in self.engine and self.ahead and self.target == 'gae' and not self.coremean and self.backend != 'torch')
         self.p, self.means, self.weigh = (tuple(float(x) for x in v) for v in (self.p, self.means, self.weigh))
         assert not self.refresh or self.means and self.kl
         assert not self.front or 'engine_v4' in self.engine or 'engine_v5' in self.engine       # an older engine would not know the switch, and say nothing
@@ -87,6 +90,7 @@ class Config:
         assert not self.lead or self.lead.endswith('.genrs') and (c.ROOT/self.lead).is_file() and self.place     # alone it would serve the normal rounds too
         assert not self.core_as or 'blind' in self.engine       # another engine would not know the switch, and say nothing
         assert len(self.weigh) in (0, 15) and (self.known == 'core+rehearsal') == bool(self.rehearse) and not (self.coremean and self.known)
+        assert (self.known == 'core+risk') == bool(self.risk)
         self.reward = {**dict(sira=SIRA, lead=LEAD).get(self.reward.get('kind'), RACE), **self.reward}
 
     def rate(self, round):
@@ -142,6 +146,10 @@ class Learner:
         self.opt = torch.optim.AdamW(self.econ, lr=cfg.lr, **kind)
         self.hopt = torch.optim.AdamW(self.head.parameters(), lr=cfg.headlr, **kind)
         self.round, self.up, self.stack = 0, None, stack.Stack(cfg.known) if cfg.known else None
+        self.risk, self.twin = None, None
+        if cfg.risk:            # D89, and beside it the baseline without its columns, to see what they add
+            import risk
+            self.risk, self.twin = risk.Risk(net, **cfg.risk), stack.Stack('core')
         if cfg.ahead and cfg.backend == 'torch':
             raise ValueError('ahead needs the update program for the card')
         if cfg.backend != 'torch':
@@ -149,7 +157,8 @@ class Learner:
             self.up = program(cfg.backend).Updater(net, self.opt, batch=-(-cfg.mb*17//4096)*256, clip=cfg.clip, vf=cfg.vf, kl=cfg.kl, ent=cfg.ent, grad=cfg.grad)
 
     def state(self):
-        return dict(opt=self.opt.state_dict(), hopt=self.hopt.state_dict(), round=self.round, **(dict(stack=self.stack.state()) if self.stack else {}))
+        return dict(opt=self.opt.state_dict(), hopt=self.hopt.state_dict(), round=self.round, **(dict(stack=self.stack.state()) if self.stack else {}),
+                    **(dict(risk=self.risk.state(), twin=self.twin.state()) if self.risk else {}))
 
     def load(self, s):
         self.opt.load_state_dict(s['opt'])
@@ -157,6 +166,9 @@ class Learner:
         self.round = s['round']
         if self.stack:
             self.stack.load(s.get('stack'))
+        if self.risk:
+            self.risk.load(s.get('risk'))
+            self.twin.load(s.get('twin'))
 
     def logp(self, b, ids, size=None, net=None):
         """(log-probabilities, values, flat places, mask) of decisions under the present net or another, preference and temperature in."""
@@ -187,7 +199,7 @@ class Learner:
         rg = np.array([reward(g, rw) for g in b.z])
         lp, value, w = b.lpd, b.value, None
         if player:                  # played by older weights: the clip and the KL limit count from the present ones, and so do the values
-            lp, value = self.present(b)
+            lp, value, la = self.present(b)
             w = (lp-b.lpd).exp()
         pay = np.array([paid(g, rw) for g in b.z])
         mc = rg[b.game]+pay[b.game]*(b.rnd <= 14)           # what was still to come
@@ -201,12 +213,18 @@ class Learner:
         if first:
             k, n = self.rescale(self.net.vhead[2], value, mc)
             value = k*value+n
-        alone = value
+        alone, tried = value, getattr(b, 'tried', None)         # tried: decisions taken at random (Config.tries)
+        if tried is not None:       # what came of them is neither the worth of the positions before, nor of their own under the policy
+            mc = np.where(tried, alone, gae(b, rg, 1., value=alone, pay=pay0, by=by, cut=tried)+alone)
+        plain = None
+        if self.risk:
+            b.risk = self.risk.expect(b)
+            plain = self.twin.values(b, alone, mc)
+            self.twin.learn(b, alone, mc)
         if self.stack:
             known = self.stack.rows(b, alone)
             value = self.stack.values(b, alone, mc, known)
             self.stack.learn(b, alone, mc, known)
-        tried = getattr(b, 'tried', None)           # decisions taken at random (Config.tries)
         raw = gae(b, rg, cfg.lam, b.core_mean(self.net) if cfg.coremean else None, cfg.across, value, pay0, by, tried)
         calls = self.calls(b, raw, rg+pay, player.suzuran if player else self.head)
         if first:
@@ -214,6 +232,8 @@ class Learner:
                 self.rescale(self.head.value, self.head(*calls[:2])[1].cpu().numpy(), calls[5].cpu().numpy())
         # the net learns from its own values: what the stack knows beyond them would only be noise to it
         target = mc if cfg.target == 'mc' else gae(b, rg, cfg.lam if cfg.tlam is None else cfg.tlam, value=alone, pay=pay0, by=by, cut=tried)+alone
+        if tried is not None:
+            target = np.where(tried, alone, target)
         spread = float(mc.std())+1e-6
         put = lambda x: torch.as_tensor(x, dtype=torch.float32, device=b.dev)
         adv, ret = put((raw-raw.mean())/(raw.std()+1e-6)), put(target)
@@ -221,13 +241,23 @@ class Learner:
             adv = adv*w.clamp(max=2.)
         if cfg.weigh:
             adv = adv*put(np.array(cfg.weigh)[b.rnd-1])
-        if tried is not None:
+        if tried is not None:       # D76: E[what came | drawn and played] - E[what came | drawn, not played], whatever the critic says: its error is in both
             lo, hi, k = cfg.trust
-            adv = adv*put(np.where(tried, k*min(1., max(0., (self.round-lo)/max(1, hi-lo))), 1.))
+            k *= min(1., max(0., (self.round-lo)/max(1, hi-lo)))
+            own = (gae(b, rg, cfg.far, None, None, value, pay0, by, tried)-raw.mean())/(raw.std()+1e-6)
+            at = np.flatnonzero(tried)
+            adv[put(at).long()], adv[put(b.held).long()] = put(k*own[at]), put(-k*own[b.held])
+            # the place was drawn before the game, so its own sample can be spared: the control group's decision stands for the draw's candidate
+            act = b.actd.clone()
+            act[put(b.held).long()] = put(b.heldact).long()
+            lp = la[b.ko+act]
+            extra = dict(n=[len(at), len(b.held)], came=[round(float(own[i].mean()), 4) if len(i) else None for i in (at, b.held)], noise=round(float(own[at].std()), 3) if len(at) else None, counts=round(k, 3))
+        else:
+            act, extra = b.actd, None
         hold, up, ref = self.ref is not None and cfg.kl, self.up, None
         if up:
             up.spread = spread
-            up.use(b.tn, b.kn, b.ti, b.tf, b.ca, b.cd, b.bias, b.actd, lp)
+            up.use(b.tn, b.kn, b.ti, b.tf, b.ca, b.cd, b.bias, act, lp)
             up.begin(cfg.temp, adv, ret, up.evaluate(self.ref, cfg.temp, tanh=True)[0] if hold else None)
         elif hold:
             ref = b.forward(self.ref, temp=cfg.temp, bias=b.bias)
@@ -257,11 +287,16 @@ class Learner:
         head = self.update_head(calls, rng)
         var = lambda m, v=value: round(1-float((mc[m]-v[m]).var()/(mc[m].var()+1e-9)), 3) if m.any() else None
         told = lambda v: [var(np.ones(b.n, bool), v), *(var((b.rnd >= lo) & (b.rnd <= hi), v) for lo, hi in ((1, 5), (6, 10), (11, 14), (15, 15)))]
+        risky = None
+        if self.risk:
+            t3 = time.monotonic()
+            loss = self.risk.learn(b, rng)
+            risky = dict(self.risk.judge(b, b.risk), loss=[round(x, 4) for x in loss], without=told(plain), sec=round(time.monotonic()-t3, 2))
         m = ls.mean(0).tolist()
         return dict(steps=b.n, passes=passes, batches=len(ls), error=round(err[0], 6), valueError=round(err[1], 5), ret=round(float((rg+pay).mean()), 4), spread=round(spread, 3),
                     explained=told(value), **(dict(alone=told(alone)) if self.stack else {}), noise=round(float(raw.std()), 4),
                     pl=round(m[0], 5), vl=round(m[1], 4), klref=round(m[2], 5), ent=round(m[3], 4), klold=round(last, 5), clipped=round(m[5], 4),
-                    norm=round(m[6], 3), head=head, **(dict(stale=[round(float((b.lpd-lp).mean()), 5), round(float(w.std()), 3), round(float(w.max()), 1)]) if player else {}), **(dict(memory=memory) if up else {}), prepSec=round(t1-t0, 2), ppoSec=round(t2-t1, 2), headSec=round(time.monotonic()-t2, 2))
+                    norm=round(m[6], 3), head=head, **(dict(stale=[round(float((b.lpd-lp).mean()), 5), round(float(w.std()), 3), round(float(w.max()), 1)]) if player else {}), **(dict(memory=memory) if up else {}), **(dict(draws=extra) if extra else {}), **(dict(risk=risky) if risky else {}), prepSec=round(t1-t0, 2), ppoSec=round(t2-t1, 2), headSec=round(time.monotonic()-t2, 2))
 
     @staticmethod
     @torch.no_grad()
@@ -276,7 +311,7 @@ class Learner:
         """(log-probability of the action taken, value) of every decision under the present weights."""
         self.up.use(b.tn, b.kn, b.ti, b.tf, b.ca, b.cd, b.bias, b.actd, b.lpd)
         la, v = self.up.evaluate(self.net, self.cfg.temp)
-        return la[b.ko+b.actd], v.cpu().numpy()
+        return la[b.ko+b.actd], v.cpu().numpy(), la
 
     def tidy(self, most=12e9):
         """After an update on the card: the allocator gives back what it only keeps, and the recorded steps are dropped once they

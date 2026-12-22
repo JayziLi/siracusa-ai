@@ -6,10 +6,38 @@ packet that tells round and phase may be missing; then the numbers on the screen
 
 What the human has bought, sold, moved or fought in the meantime does not matter: the book is made again from memory anyway."""
 from copy import deepcopy
+import time
 
-from mumu_bridge import protocol
+from mumu_bridge import mem_reader, protocol
 from runtime import BAND, MAIN
 from summons import RecordingDecoder
+
+
+class LiveTailer(mem_reader.MuMuStreamTailer):
+    """Holds on to the buffer of the connection that is alive. The one of a connection that is over stays in memory with all it has received,
+    and looks as good: on 12-21 the network broke in round 12, and the player went on with the old buffer, in which nothing ever changed. The
+    server sends something every three seconds, so the buffer that gets it is the right one, and while none does there is no match."""
+    WAIT = 8.
+
+    def attach(self, wait_live_sec=0.):
+        found = mem_reader.scan_live_match_buffers(self.pid)
+        c = self._alive(found)
+        if c is None:
+            return None
+        self.base_addr, self.sbuf_addr, self.ring_start, self.ring_size = c.addr, c.sbuf_addr, c.ring_start, c.ring_size
+        self.ring_off = (c.addr - c.ring_start) % c.ring_size
+        self.cursor, self.is_midmatch, self.last_heartbeat_seq, self.last_activity_ts, self._rx_buf = 0, c.is_midmatch, -1, time.time(), bytearray()
+        return c
+
+    def _alive(self, found):
+        end = time.monotonic() + self.WAIT
+        while found and time.monotonic() < end:
+            for c in found:
+                sb = mem_reader._parse_valid_sbuf(mem_reader.read_bytes(self.pid, c.sbuf_addr, mem_reader._SBUF_SIZE), c.sbuf_addr)
+                if sb and (sb.sb_data, sb.sb_datalen) == (c.ring_start, c.ring_size) and sb.write_off != c.write_off:
+                    return c
+            time.sleep(.1)
+        return None
 
 
 def met(st, g, base_of):
@@ -74,6 +102,27 @@ def prep_on_screen(dec, rnd, lp, gold):
     x.round_num, x.phase = x.player_round, 3
     x.start_lp, x.prev_round, x.prev_lp = max(lp, x.start_lp or 0), rnd, lp
     return x
+
+
+def prep_in_memory(dec, lp=None, gold=None, least=1):
+    """The same without the number of the round, which round 15 shows as "??" (12-20: nothing could have connected it again there). The packet
+    tells it: the one block of a player in it, its covenants and its shop in order, that agrees with whatever can be read on the screen."""
+    st = dec.state
+    if st.player_round and st.player_round >= least and lp in (None, st.lp) and gold in (None, st.funds):
+        return prep_on_screen(dec, st.player_round, st.lp, st.funds)
+    for _, data in reversed(dec.pending_sync):
+        found = {}
+        for k in range(13, len(data) - 183):
+            if data[k:k + 2] != b"\x00\x1a" or set(data[k + 7:k + 184:7]) != set(dec.cat.num_to_bond):
+                continue
+            for p in range(max(0, k - 4000), k - 5):
+                one, zero, life, rnd, level, funds = data[p:p + 6]
+                if one == 1 and zero == 0 and least <= rnd <= 30 and 1 <= level <= 6 and 0 < life <= 60 and lp in (None, life) and gold in (None, funds) and (rnd, life, funds) not in found:
+                    found[rnd, life, funds] = prep_on_screen(dec, rnd, life, funds)
+        good = [x for x in found.values() if x is not None and x.units]
+        if good:
+            return good[0] if len(good) == 1 else None
+    return None
 
 
 def _all(data, head):

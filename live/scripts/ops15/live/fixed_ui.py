@@ -60,9 +60,7 @@ class FixedUI:
     bench_drag_xy = VisionEngine.bench_drag_xy
     item_xy = VisionEngine.item_xy
     update_cam = VisionEngine.update_cam
-    fit_dcam = VisionEngine.fit_dcam
     _cam_gray = staticmethod(VisionEngine._cam_gray)
-    boss_bar_side = staticmethod(VisionEngine.boss_bar_side)
     bench_diff = staticmethod(VisionEngine.bench_diff)
     board_diff = staticmethod(VisionEngine.board_diff)
     is_holding_unit = staticmethod(VisionEngine.is_holding_unit)
@@ -86,6 +84,21 @@ class FixedUI:
 
     def numrec(self, img, box, fallback_det=False):
         return self.digits.read(img, box, dark=tuple(box) == ROUND_BOX)
+
+    @staticmethod
+    def boss_bar_side(img):
+        """+1: the red health bar of the leader is on the right of the picture, -1: on the left, None: there is none (two leaders have none), or on
+        both. VisionEngine looks down to 49% of the height, but the bars end at 36% to 53%, depending on the leader: it missed three of eight (12-20)."""
+        h, w = img.shape[:2]
+        need = w * 12 // 100 // 3
+
+        def bar(first, last):
+            b, g, r = np.moveaxis(img[h * 34 // 100:h * 57 // 100:3, w * first // 100:w * last // 100:3].astype(np.int32), 2, 0)
+            red = np.cumsum((r >= 150) & (r * 5 >= g * 8) & (r * 5 >= b * 8), axis=1)
+            rows = (red[:, need:] - red[:, :-need] == need).any(axis=1)
+            return bool((rows[1:] & rows[:-1]).any())
+        right, left = bar(65, 89), bar(11, 35)
+        return None if right == left else 1 if right else -1
 
     @staticmethod
     def sync_timeout(img):

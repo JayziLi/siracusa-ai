@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>叙拉古 AI</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d8466'/%3E%3Cpath d='M9 8v7a7 7 0 0 0 14 0V8l-4 4h-6z' fill='%23fff'/%3E%3Cpath d='M16 22v4' stroke='%23fff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#15181a; --card:#1d2124; --card2:#282d31; --line:#31373c; --ink:#eef1f2; --sub:#a9b2b8; --dim:#7a848b;
+  --go:#5fcfae; --go-ink:#08211a; --go-soft:#1c3931; --gold:#e6b655; --bad:#f08273; --bad-soft:#3f2623; --warn-soft:#3a311c;
+  --low:#2a3034; --high:#3b444a; --shade:rgba(0,0,0,.35);
+}
+:root[data-theme=light]{
+  color-scheme:light;
+  --bg:#f1f4f3; --card:#fff; --card2:#e9edec; --line:#d9dfdd; --ink:#1a2023; --sub:#525d63; --dim:#78838a;
+  --go:#0d8466; --go-ink:#fff; --go-soft:#d5ede5; --gold:#a8730c; --bad:#c23a29; --bad-soft:#fbe3df; --warn-soft:#fbf0d4;
+  --low:#e2e8e6; --high:#cbd4d1; --shade:rgba(20,30,30,.16);
+}
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:14px/1.5 "Microsoft YaHei UI","Microsoft YaHei",sans-serif;display:flex;flex-direction:column;overflow:hidden;user-select:none}
+.n{font-family:Bahnschrift,"Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+button,input{font:inherit;color:inherit}
+button{border:0;background:var(--card2);border-radius:8px;padding:0 16px;height:38px;cursor:pointer;white-space:nowrap}
+button:hover{filter:brightness(1.12)}
+:root[data-theme=light] button:hover{filter:brightness(.96)}
+button:disabled{opacity:.45;cursor:default;filter:none}
+:focus-visible{outline:2px solid var(--go);outline-offset:2px}
+button.go{background:var(--go);color:var(--go-ink);font-weight:700;padding:0 26px}
+button.halt{background:var(--bad-soft);color:var(--bad);font-weight:700}
+button.quiet{background:none;color:var(--sub);padding:0 10px}
+button.quiet:hover,button.quiet[aria-expanded=true]{background:var(--card2);color:var(--ink);filter:none}
+
+header{display:flex;align-items:center;gap:10px;padding:14px 22px 12px}
+header .name{font-size:19px;font-weight:700}
+header .ver{color:var(--dim);font-size:14px;margin-left:-3px}
+#status{display:flex;align-items:center;gap:8px;margin-left:14px;font-size:15px}
+#status i{width:9px;height:9px;border-radius:50%;background:var(--dim)}
+#status.on i{background:var(--go)} #status.wait i{background:var(--gold)}
+#clock{color:var(--dim)}
+.sp{flex:1}
+
+#alert{margin:0 22px 12px;padding:12px 16px;border-radius:10px;background:var(--warn-soft);display:flex;gap:12px;align-items:baseline}
+#alert b{color:var(--gold);white-space:nowrap}
+#alert.bad{background:var(--bad-soft)} #alert.bad b{color:var(--bad)}
+
+main{flex:1;min-height:0;padding:0 22px 20px}
+#play{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(330px,1fr);grid-template-rows:auto minmax(0,1fr);gap:16px 20px}
+
+#top{grid-column:1/3;display:flex;gap:22px;align-items:center}
+.stat{display:flex;align-items:baseline;gap:7px;white-space:nowrap}
+.stat b{font-size:30px;line-height:1;font-weight:600}
+.stat span{color:var(--sub);font-size:13px}
+.stat.low b{color:var(--bad)}
+#lp,#gold{min-width:66px} #lv{min-width:136px}
+#strip{flex:1;display:grid;grid-template-columns:repeat(15,1fr);gap:4px;min-width:0}
+#strip div{height:42px;border-radius:7px;background:var(--card);color:var(--dim);display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.15;font-size:15px}
+#strip small{font-size:11px;font-family:"Microsoft YaHei UI",sans-serif}
+#strip .past{background:var(--go-soft);color:var(--ink)}
+#strip .now{background:var(--go);color:var(--go-ink);font-weight:700}
+#strip .lost{background:var(--bad-soft)} #strip .lost small{color:var(--bad);font-weight:700}
+
+#left{min-height:0;display:flex;flex-direction:column;gap:14px}
+h2{font-size:13px;font-weight:400;color:var(--sub);display:flex;gap:8px;align-items:baseline;margin-bottom:6px}
+h2 em{font-style:normal;color:var(--dim)}
+#fieldbox{flex:0 1 auto;min-height:0;aspect-ratio:9/4;display:flex;justify-content:center;container-type:size}
+#field{display:grid;grid-template-columns:repeat(9,1fr);grid-template-rows:repeat(4,1fr);gap:4px;width:min(100cqw,225cqh);aspect-ratio:9/4}
+.c{border-radius:6px;position:relative;min-width:0;min-height:0;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--dim)}
+.c.low{background:var(--low)} .c.high{background:var(--high)}
+.c.home{color:var(--go)} .c.gate{color:var(--bad)}
+.c.home::before,.c.gate::before{content:"";position:absolute;inset:18%;border:2px solid;border-radius:6px;opacity:.55}
+.op{position:absolute;inset:0;border-radius:6px;overflow:hidden;background:var(--card2);color:#fff;box-shadow:0 0 0 1px var(--shade)}
+.op img{width:100%;height:100%;object-fit:cover;display:block}
+.op span{position:absolute;left:0;right:0;bottom:0;padding:9px 2px 2px;font-size:12px;line-height:1.2;text-align:center;white-space:nowrap;overflow:hidden;background:linear-gradient(transparent,rgba(0,0,0,.82) 55%)}
+.op span.long{font-size:10.5px;letter-spacing:-.3px}
+.op.bare span{inset:0;display:flex;align-items:center;justify-content:center;white-space:normal;background:none;color:var(--ink);padding:4px;font-size:13px}
+.op.gold{box-shadow:0 0 0 2px var(--gold)}
+.eq{position:absolute;right:4px;top:4px;height:18px;padding:0 5px;border-radius:9px;background:rgba(0,0,0,.66);font-size:11px;line-height:18px;white-space:nowrap}
+.face{position:absolute;left:4px;top:4px;width:18px;height:18px;border-radius:50%;background:rgba(0,0,0,.66)}
+.face::after{content:"";position:absolute;left:7px;top:4.5px;border:4.5px solid transparent;border-left:6px solid #fff;border-right:0}
+.face.LEFT{transform:rotate(180deg)} .face.UP{transform:rotate(-90deg)} .face.DOWN{transform:rotate(90deg)}
+.row{display:flex;gap:8px;height:64px;align-items:stretch;overflow:hidden}
+.who{width:64px;height:64px;position:relative;flex:none}
+.who .op span{font-size:10.5px;padding-top:7px}
+.who .op.bare span{font-size:11px}
+.who .op.gold{box-shadow:inset 0 0 0 2px var(--gold)} .who .op.gold img{padding:2px;border-radius:6px}
+.thing{align-self:center;padding:5px 11px;border-radius:7px;background:var(--card);color:var(--sub);font-size:13px;white-space:nowrap}
+.none{color:var(--dim);align-self:center;font-size:13px}
+#shop{display:flex;gap:8px;height:90px}
+.card{width:64px;text-align:center;color:var(--sub);font-size:13px;line-height:24px;flex:none}
+.card .who.sold{border-radius:6px;background:var(--card);opacity:.6}
+.card.pick .op{box-shadow:0 0 0 2px var(--go)} .card.pick{color:var(--go);font-weight:700}
+
+#right{min-height:0;display:flex;flex-direction:column;gap:16px}
+#act{background:var(--card);border-radius:14px;padding:18px 20px;min-height:184px}
+#act .big{display:flex;align-items:baseline;gap:12px;font-size:24px;font-weight:700;line-height:1.3}
+#act .big div{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#act .big .n{margin-left:auto;color:var(--go);font-size:28px;font-weight:600}
+#act .cap{color:var(--sub);font-size:13px;margin-bottom:4px;display:flex;justify-content:space-between}
+#act p{color:var(--sub);margin-top:6px}
+#act.win .big{color:var(--go)} #act.lose .big{color:var(--bad)}
+.alt{display:grid;grid-template-columns:minmax(0,1fr) 34% 40px;gap:10px;align-items:center;margin-top:8px;color:var(--sub);font-size:13px}
+.alt div:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.alt .n{text-align:right}
+.bar{height:6px;border-radius:3px;background:var(--card2);overflow:hidden}
+.bar i{display:block;height:100%;border-radius:3px;background:var(--dim)}
+.alt.first{color:var(--ink)} .alt.first .bar i,.bond.main .bar i{background:var(--go)}
+.bond{display:grid;grid-template-columns:56px minmax(0,1fr) 44px;gap:10px;align-items:center;padding:3px 0;color:var(--sub)}
+.bond .n{text-align:right;font-size:16px}
+.bond.main{color:var(--ink);font-weight:700}
+#stepbox{flex:1;min-height:0;display:flex;flex-direction:column}
+#steps{overflow-y:auto;min-height:0;flex:1;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+#steps h3{font-size:12.5px;font-weight:400;color:var(--dim);padding:8px 0 2px;position:sticky;top:0;background:var(--bg)}
+#steps h3:first-child{padding-top:0}
+.step{display:flex;gap:10px;padding:3px 0;align-items:baseline}
+.step i{font-style:normal;color:var(--dim);width:30px;flex:none}
+.step div{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.step .n{flex:none;color:var(--dim);font-size:13px}
+.step.bad,.step.bad .n{color:var(--bad)}
+
+#home{display:flex;align-items:center;justify-content:center}
+#home>div{width:min(860px,100%);display:grid;grid-template-columns:1.1fr 1fr;gap:56px}
+#home h1{font-size:26px;line-height:1.35;margin-bottom:18px}
+#home ol{list-style:none;padding:0;display:grid;gap:14px}
+#home li{display:grid;grid-template-columns:26px 1fr;gap:10px}
+#home li>i{font-style:normal;width:24px;height:24px;border-radius:50%;background:var(--card2);color:var(--sub);display:flex;align-items:center;justify-content:center;font-size:13px}
+#home li.ok>i{background:var(--go-soft);color:var(--go)} #home li.no>i{background:var(--warn-soft);color:var(--gold)}
+#home li p{color:var(--sub);font-size:13px}
+#homeGo{display:flex;align-items:center;gap:22px;margin-top:28px}
+#homeGo .go{height:48px;padding:0 44px;font-size:17px}
+#home .past{align-self:start}
+#home .past h2{font-size:14px;margin-bottom:10px}
+.g{display:grid;grid-template-columns:78px 1fr auto;gap:12px;padding:9px 0;border-top:1px solid var(--line);align-items:baseline}
+.g .n{color:var(--dim);font-size:13px} .g .n:last-child{color:var(--sub)}
+.g b{font-weight:400} .g.win b{color:var(--go);font-weight:700}
+
+aside{position:fixed;top:0;right:0;bottom:0;width:min(620px,94vw);background:var(--card);box-shadow:-12px 0 40px var(--shade);display:flex;flex-direction:column;z-index:9;padding:16px 20px 20px}
+aside .bar1{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+aside .bar1 b{font-size:17px;margin-right:auto}
+.seg{display:flex;background:var(--card2);border-radius:8px;padding:3px}
+.seg button{height:30px;padding:0 13px;border-radius:6px;background:none;color:var(--sub)}
+.seg button[aria-pressed=true]{background:var(--card);color:var(--ink);filter:none}
+#lines{flex:1;overflow:auto;font:12.5px/1.65 Consolas,"Microsoft YaHei UI",monospace;white-space:pre-wrap;word-break:break-all;user-select:text;color:var(--sub);scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+#lines .err{color:var(--bad)} #lines .warn{color:var(--gold)} #lines .mark{color:var(--ink)}
+#set{width:min(430px,94vw)}
+.opt{display:flex;align-items:center;gap:16px;padding:13px 0;border-top:1px solid var(--line)}
+.opt>div:first-child{flex:1}
+.opt p{color:var(--dim);font-size:12.5px;line-height:1.45}
+.opt.col{flex-direction:column;align-items:stretch;gap:8px}
+.opt input[type=text]{background:var(--bg);border:1px solid var(--line);border-radius:8px;height:36px;padding:0 11px;width:100%}
+.opt input[type=checkbox]{appearance:none;width:42px;height:24px;border-radius:12px;background:var(--card2);position:relative;cursor:pointer;flex:none;border:1px solid var(--line)}
+.opt input[type=checkbox]::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:var(--sub);left:3px;top:3px}
+.opt input[type=checkbox]:checked{background:var(--go);border-color:var(--go)}
+.opt input[type=checkbox]:checked::after{left:21px;background:var(--go-ink)}
+.num{display:flex;align-items:center;gap:2px;color:var(--sub)}
+.num button{width:32px;height:32px;padding:0;font-size:18px;line-height:1;background:none}
+.num button:hover{background:var(--card2)}
+.num b{min-width:26px;text-align:center;font-size:18px;color:var(--ink);font-weight:600}
+#gone{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:20;text-align:center}
+#gone b{font-size:22px;display:block;margin-bottom:6px} #gone p{color:var(--sub)}
+@media (max-height:700px){#act{min-height:150px;padding:14px 18px} .stat b{font-size:26px} #right{gap:12px}}
+</style>
+</head>
+<body>
+<header>
+  <span class="name">叙拉古 AI</span><span class="ver n" id="ver"></span>
+  <div id="status"><i></i><span id="stText"></span><span id="clock" class="n"></span></div>
+  <div class="sp"></div>
+  <div class="num" id="games"><span>打</span><button data-by="-1" aria-label="少打一局">−</button><b class="n" id="gamesN">1</b><button data-by="1" aria-label="多打一局">+</button><span>局</span></div>
+  <button class="go" id="bGo">开始</button>
+  <span id="goPlace" hidden></span>
+  <button id="bPause">暂停</button>
+  <button class="halt" id="bStop">停止 F8</button>
+  <button class="quiet" id="bLog" aria-expanded="false">日志</button>
+  <button class="quiet" id="bSet" aria-expanded="false">设置</button>
+</header>
+<div id="alert" hidden><b></b><span></span></div>
+
+<main id="play" hidden>
+  <section id="top"><div class="stat" id="lp"></div><div class="stat" id="gold"></div><div class="stat" id="lv"></div><div id="strip" class="n"></div></section>
+  <section id="left">
+    <div id="fieldbox"><div id="field"></div></div>
+    <div><h2 id="benchH"></h2><div class="row" id="bench"></div></div>
+    <div id="shopbox"><h2 id="shopH"></h2><div id="shop"></div></div>
+  </section>
+  <section id="right">
+    <div id="act"></div>
+    <div><h2>盟约层数</h2><div id="bonds"></div></div>
+    <div id="stepbox"><h2>做过的事</h2><div id="steps"></div></div>
+  </section>
+</main>
+
+<main id="home" hidden><div>
+  <div><h1 id="homeT"></h1><ol id="todo"></ol><div id="homeGo"></div></div>
+  <div class="past"><h2>最近几局</h2><div id="past"></div></div>
+</div></main>
+
+<aside id="log" hidden>
+  <div class="bar1"><b>日志</b><div class="seg" id="logKind"><button data-v="main" aria-pressed="true">重要</button><button data-v="all" aria-pressed="false">全部</button></div><button id="bCopy">复制</button><button class="quiet" data-close>关闭</button></div>
+  <div id="lines"></div>
+</aside>
+
+<aside id="set" hidden>
+  <div class="bar1"><b>设置</b><button class="quiet" data-close>关闭</button></div>
+  <label class="opt"><div>从头开始<p>不接着上次没打完的那局</p></div><input type="checkbox" id="fresh"></label>
+  <label class="opt"><div>允许冻结商店<p>AI 觉得值得留时，把商店留到下回合</p></div><input type="checkbox" id="freeze"></label>
+  <div class="opt"><div>颜色</div><div class="seg" id="theme"><button data-v="auto">跟随系统</button><button data-v="dark">深色</button><button data-v="light">浅色</button></div></div>
+  <div class="opt col live"><div>直播标题</div><input type="text" id="title" maxlength="60" spellcheck="false"></div>
+  <div class="opt live"><div>直播叠加层<p class="n" id="overlay"></p></div><button id="bUrl">复制地址</button></div>
+  <div class="opt"><div>模型<p id="weights"></p></div></div>
+</aside>
+
+<div id="gone" hidden><div><b>程序已经关了</b><p>重新打开控制台就能接着用。</p></div></div>
+
+<script>
+const BOOT = /*BOOT*/null;
+const KEY = new URLSearchParams(location.search).get('k'), $ = id => document.getElementById(id);
+const VERBS = {'买':'买入','结束采购':'结束','刷新商店':'刷新','升级商店':'升级','冻结商店':'冻结','解冻商店':'解冻'};
+const KINDS = {win:'通关', core:'过了 14 回合，核心没击破'};
+const BOSS_FIELD = 'act3autochess_escaped_single';
+let S = null, seen = 0, all = [], kind = 'main', steps = new Map(), lastRound = 0, fails = 0, goAt = null, gold = null;
+
+function h(tag, cls, ...kids){
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  e.append(...kids.filter(x => x !== null && x !== undefined && x !== false));
+  return e;
+}
+const memo = {};
+function put(id, data, make){            // a part of the page is built again only when what it shows has changed
+  const k = JSON.stringify(data);
+  if (memo[id] === k) return;
+  memo[id] = k;
+  $(id).replaceChildren(...[make()].flat().filter(Boolean));
+}
+const show = (id, on) => { $(id).hidden = !on; };
+const pct = x => Math.round((x || 0) * 100) + '%';
+const send = x => fetch('/do?k=' + KEY, {method: 'POST', body: JSON.stringify(x)}).then(ask, () => {});
+const words = d => { const [v, ...r] = String(d || '').split(' '); return [VERBS[v] || v, r.join(' ')]; };
+const say = d => words(d).join(' ').trim();
+const clock = s => (s >= 3600 ? Math.floor(s / 3600) + ':' : '') + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+const lostRound = g => KINDS[g.kind] || `第 ${g.round} 回合输了`;
+
+function op(u){
+  const id = BOOT.faces[u.name], e = h('div', 'op' + (u.golden ? ' gold' : '') + (id ? '' : ' bare'));
+  if (id){ const i = h('img'); i.src = `/face?id=${encodeURIComponent(id)}&k=${KEY}`; i.alt = ''; i.draggable = false; e.append(i); }
+  e.append(h('span', u.name.length > 4 ? 'long' : '', u.name));
+  const it = u.items || [];
+  if (it.length) e.append(h('div', 'eq', '装备 ' + it.length));
+  e.title = u.name + (u.golden ? '（精锐）' : '') + (it.length ? '\n装备：' + it.join('、') : '') + (u.cell ? '\n朝' + ({RIGHT: '右', LEFT: '左', UP: '上', DOWN: '下'}[u.cell[2]] || '右') : '');
+  return e;
+}
+
+function field(t){
+  const rows = BOOT.fields[t.round >= 14 ? BOSS_FIELD : t.stage] || BOOT.fields[BOSS_FIELD], at = {};
+  for (const u of t.board || []) if (u.cell) at[u.cell[0] + ',' + u.cell[1]] = u;
+  return rows.flatMap((row, i) => row.map((k, j) => {
+    const u = at[(12 - i) + ',' + (j + 2)], c = h('div', 'c ' + k);
+    if (u) c.append(op(u), h('div', 'face ' + (u.cell[2] || 'RIGHT')));
+    else if (k === 'home') c.append('基地');
+    else if (k === 'gate') c.append('敌人');
+    return c;
+  }));
+}
+
+function strip(t){
+  return Array.from({length: 15}, (_, i) => {
+    const n = i + 1, r = S.rounds[n], over = S.over, lost = r && r.lost > 0;
+    const past = n < t.round || over && (over.kind === 'win' || over.kind === 'core' && n < 15), now = n === t.round && !past;
+    const note = lost ? '−' + r.lost : n === 14 ? '首领' : n === 15 ? '核心' : '';
+    const e = h('div', now ? 'now' : past ? 'past' + (lost ? ' lost' : '') : '', String(n), note && h('small', '', note));
+    e.title = r ? `第 ${n} 回合${lost ? '掉 ' + r.lost + ' 血' : '没掉血'}，剩 ${r.lp} 血` : `第 ${n} 回合`;
+    return e;
+  });
+}
+
+function guess(t){
+  const p = t.pred;
+  if (!p || p.round !== t.round || !(p.runs || []).length) return '';
+  if (t.round === 15) return '';                       // reckoned with another core
+  const a = p.runs.reduce((x, y) => x + y, 0) / p.runs.length;
+  return a < .05 ? `模拟器推演了 ${p.runs.length} 次，都不掉血` : `模拟器推演了 ${p.runs.length} 次，平均掉 ${a.toFixed(1)} 血`;
+}
+
+function act(t){
+  const box = $('act'), over = S.over;
+  box.className = over ? (over.kind === 'win' ? 'win' : 'lose') : '';
+  const layers = (t.bonds || []).slice(0, 3).map(b => `${b.name} ${b.layers} 层`).join(' · ');
+  if (over) return [h('div', 'big', h('div', '', over.kind === 'win' ? '通关' : lostRound(over))),
+                    h('p', '', over.kind === 'win' ? `剩 ${t.lp} 血${S.core ? '，击破核心「' + S.core + '」' : ''}` : S.core ? `这局的核心是「${S.core}」` : ''),
+                    h('p', '', layers),
+                    S.status === 'running' && S.game < S.of && h('p', '', '接着打下一局')];
+  if (t.phase === 'battle') return [h('div', 'cap', `第 ${t.round} 回合`), h('div', 'big', h('div', '', '正在战斗')),
+                    h('p', '', t.round === 15 && S.core ? `隐秘核心是「${S.core}」` : guess(t)), t.boss && t.round === 14 && h('p', '', `首领是「${t.boss}」`)];
+  if (t.phase === 'layout') return [h('div', 'cap', `第 ${t.round} 回合`), h('div', 'big', h('div', '', '正在摆位')), h('p', '', '把每个人放到算好的格子，朝向也对上，再开战')];
+  const d = t.latest;
+  if (!d) return [h('div', 'big', h('div', '', '正在看局面'))];
+  return [h('div', 'cap', h('span', '', 'AI 的决定'), h('span', '', '把握')),
+          h('div', 'big', h('div', '', say(d.desc)), h('span', 'n', pct(d.conf))),
+          ...(d.top || []).slice(0, 3).map((x, i) => {
+            const b = h('i'); b.style.width = pct(x.prob);
+            return h('div', 'alt' + (i ? '' : ' first'), h('div', '', say(x.desc)), h('div', 'bar', b), h('div', 'n', pct(x.prob)));
+          })];
+}
+
+function bonds(t){
+  const bs = (t.bonds || []).slice(0, 5), top = Math.max(1, ...bs.map(b => b.layers));
+  if (!bs.length) return h('div', 'none', '还没有叠起来');
+  return bs.map(b => {
+    const i = h('i'); i.style.width = Math.max(1.5, 100 * b.layers / top) + '%';
+    return h('div', 'bond' + (b.name === t.focus ? ' main' : ''), h('div', '', b.name), h('div', 'bar', i), h('div', 'n', String(b.layers)));
+  });
+}
+
+function remember(t){
+  if (t.round < lastRound) steps.clear();
+  lastRound = t.round;
+  for (const x of [...(t.history || [])].reverse()) steps.set([x.ts, x.round, x.gold, x.desc, x.value].join('|'), x);
+}
+function stepList(){
+  const out = [];
+  let rnd = null, prev = null;
+  for (const x of [...steps.values()].reverse()){
+    if (x.round !== rnd){ out.push(h('h3', '', `第 ${x.round} 回合`)); rnd = x.round; prev = null; }
+    const [v, what] = words(x.desc);
+    if (prev && prev.v === v && !what && v === '刷新' && x.verified !== false && !prev.bad){ prev.n++; prev.e.children[1].textContent = `${prev.n} 次`; prev.e.children[2].textContent = ''; continue; }
+    const bad = x.verified === false, e = h('div', 'step' + (bad ? ' bad' : ''), h('i', '', v), h('div', '', what), h('div', 'n', bad ? '没做成' : pct(x.conf)));
+    out.push(e);
+    prev = {v, e, n: 1, bad};
+  }
+  return out;
+}
+
+function play(t){
+  const lp = $('lp'), v = (x, y) => x === null || x === undefined ? '–' : y ? y(x) : String(x);
+  lp.classList.toggle('low', t.lp !== null && t.lp <= 5);
+  put('lp', t.lp, () => [h('b', 'n', v(t.lp)), h('span', '', '生命')]);
+  if (t.gold !== null && t.gold !== undefined) gold = t.gold;          // a fight does not show it, and does not change it
+  put('gold', gold, () => [h('b', 'n', v(gold)), h('span', '', '资金')]);
+  put('lv', [t.shop_level, t.upgrade_cost], () => [h('b', 'n', v(t.shop_level)), h('span', '', '级商店' + (t.upgrade_cost ? `，升级要 ${t.upgrade_cost}` : ''))]);
+  put('strip', [t.round, S.rounds, S.over], () => strip(t));
+  put('field', [t.round >= 14, t.stage, t.board], () => field(t));
+  const bench = t.bench || [], items = t.hand_items || [];
+  put('benchH', [bench.length, items.length], () => ['备战区', h('em', 'n', `${bench.length} 人` + (items.length ? `，${items.length} 件装备` : ''))]);
+  put('bench', [bench, items], () => bench.length + items.length ? [...bench.map(u => h('div', 'who', op(u))), ...items.map(x => h('div', 'thing', x))] : h('div', 'none', '空着'));
+  const cards = t.cards || [], [verb, what] = words((t.latest || {}).desc);
+  put('shopH', !!t.frozen, () => ['商店', t.frozen && h('em', '', '已冻结，留到下回合')]);
+  put('shop', [cards, t.phase, verb, what], () => cards.length ? cards.slice(0, 6).map(c => {
+    if (c.empty) return h('div', 'card', h('div', 'who sold'));
+    return h('div', 'card' + (t.phase === 'prep' && verb === '买入' && c.name === what ? ' pick' : ''), h('div', 'who', op({name: c.name || '–'})), h('span', 'n', `${c.cost ?? '?'} 块`));
+  }) : []);
+  $('shopbox').style.visibility = cards.length ? '' : 'hidden';
+  put('act', [t.phase, t.round, t.latest, t.pred, t.lp, t.bonds, S.over, S.core, S.status, S.game], () => act(t));
+  put('bonds', [t.bonds, t.focus], () => bonds(t));
+  remember(t);
+  put('steps', [...steps.values()].map(x => [x.ts, x.desc, x.verified]), stepList);
+}
+
+function home(){
+  const st = S.status, wait = S.hold || S.slow;
+  put('homeT', [S.device, st, !!wait], () => st === 'paused' ? '已暂停' : st === 'waiting' ? '马上自动接着打' : st === 'running' ? (wait ? '在等游戏' : '正在进入对局') : S.device ? '准备好了，点「开始」就行' : '先把游戏打开');
+  put('todo', [S.device, st, !!wait], () => st !== 'idle' ? [
+    h('li', '', h('i', '', '·'), st === 'paused' ? h('div', '', '点「继续」接着打', h('p', '', '不想打了就点「停止」')) :
+      st === 'waiting' ? h('div', '', '程序意外退出了，会自己重启，接着打同一局', h('p', '', '不想打了就点「停止」')) :
+      wait ? h('div', '', '看上面的提示', h('p', '', '游戏恢复以后，它会自己接着做')) :
+      h('div', '', 'AI 在选分组和策略，别碰模拟器', h('p', '', '进了第 1 回合，这里会换成棋盘')))] : [
+    h('li', S.device ? 'ok' : 'no', h('i', '', S.device ? '✓' : '1'), h('div', '', S.device ? 'MuMu 模拟器开着' : '打开 MuMu 模拟器，进游戏', !S.device && h('p', '', '分辨率要 1920×1080'))),
+    h('li', '', h('i', '', '2'), h('div', '', '停在「卫戍协议」的个人模拟大厅', h('p', '', '规程调到 20，自选编队清空。分组和铃兰策略 AI 会自己选'))),
+    h('li', '', h('i', '', '3'), h('div', '', '点「开始」，之后别碰模拟器', h('p', '', '想停随时按 F8，或者点「停止」')))]);
+  put('past', S.past, () => S.past.length ? S.past.map(g =>
+    h('div', 'g ' + g.kind, h('span', 'n', g.ts), h('b', '', lostRound(g)), h('span', 'n', (g.kind === 'win' && g.lp !== null ? `剩 ${g.lp} 血，` : '') + `叙拉古 ${g.layers}`))) : h('div', 'none', '还没打过'));
+}
+
+function render(){
+  const st = S.status, idle = st === 'idle', t = S.t, on = t && (!idle || S.over || steps.size);
+  const slow = st === 'running' && !S.hold && S.slow;
+  $('status').className = st === 'running' && !S.hold && !slow ? 'on' : idle ? '' : 'wait';
+  const of = S.of > 1 && !idle ? `第 ${S.game}/${S.of} 局，` : '';
+  $('stText').textContent = st === 'waiting' ? `${S.wait} 秒后自动接着打` : st === 'paused' ? of + '已暂停' : idle ? (S.over ? '打完了' : '没在打') : S.hold ? '在等你' : slow ? '在等游戏' : of + (t ? `第 ${t.round} 回合` : '正在进入对局');
+  $('clock').textContent = idle || !S.elapsed ? '' : clock(S.elapsed);
+  document.title = '叙拉古 AI' + (st === 'running' && t ? ` · 第 ${t.round} 回合` : '');
+  show('games', idle);
+  $('gamesN').textContent = S.games;
+  show('bGo', st !== 'running');
+  $('bGo').textContent = st === 'paused' ? '继续' : st === 'waiting' ? '现在就接着打' : '开始';
+  show('bPause', st === 'running');
+  show('bStop', !idle);
+  const why = S.hold || slow || idle && S.note && S.note[1];
+  show('alert', !!why);
+  $('alert').className = S.hold || slow ? '' : 'bad';
+  $('alert').children[0].textContent = S.hold ? '需要你处理' : slow ? '等了超过一分钟' : (S.note || [''])[0];
+  $('alert').children[1].textContent = S.hold ? S.hold + '。弄好以后会自动接着打。' : slow ? slow + '。画面要是一直卡着不动，就关掉游戏重新打开。' : why || '';
+  show('play', on);
+  show('home', !on);
+  const place = on ? $('goPlace') : $('homeGo');
+  if (place !== goAt){ goAt = place; if (on) place.before($('games'), $('bGo')); else place.append($('bGo'), $('games')); }
+  if (on) play(t); else home();
+  $('fresh').checked = S.fresh;
+  $('freeze').checked = S.freeze;
+  if (document.activeElement !== $('title')) $('title').value = S.title;
+  theme(S.theme);
+}
+
+const lightNow = matchMedia('(prefers-color-scheme: light)');
+function theme(x){
+  document.documentElement.dataset.theme = x === 'light' || x === 'auto' && lightNow.matches ? 'light' : 'dark';
+  for (const b of $('theme').children) b.setAttribute('aria-pressed', b.dataset.v === x);
+}
+
+/* ---------- log ---------- */
+const MAIN = /->|★|===|本局结束|局结果|急停|已启动|已退出|暂停|恢复|✗|✖|⚠|⏸|\[未|\[UI\]/;
+const cls = x => /✗|✖|失败(?!品)|异常|\[未/.test(x) ? 'err' : /⚠|⏸/.test(x) ? 'warn' : /===/.test(x) ? 'mark' : '';
+const wanted = x => kind === 'all' || MAIN.test(x);
+function addLines(xs, anew){
+  const box = $('lines'), end = anew || box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  if (anew) box.replaceChildren();
+  box.append(...xs.filter(wanted).map(x => h('div', cls(x), x)));
+  while (box.children.length > 1500) box.firstChild.remove();
+  if (end) box.scrollTop = box.scrollHeight;
+}
+function panel(id){
+  for (const [p, b] of [['log', 'bLog'], ['set', 'bSet']]){
+    const on = p === id && $(p).hidden;
+    show(p, on);
+    $(b).setAttribute('aria-expanded', on);
+  }
+  if (!$('log').hidden) addLines(all, true);
+}
+
+/* ---------- buttons ---------- */
+$('bGo').onclick = () => send({do: 'start'});
+$('bPause').onclick = () => send({do: 'pause'});
+$('bStop').onclick = () => send({do: 'stop'});
+$('bLog').onclick = () => panel('log');
+$('bSet').onclick = () => panel('set');
+for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => panel('');
+for (const b of $('games').querySelectorAll('button')) b.onclick = () => send({do: 'set', games: S.games + Number(b.dataset.by)});
+$('fresh').onchange = e => send({do: 'set', fresh: e.target.checked});
+$('freeze').onchange = e => send({do: 'set', freeze: e.target.checked});
+$('title').onchange = e => send({do: 'set', title: e.target.value});
+for (const b of $('theme').children) b.onclick = () => send({do: 'set', theme: b.dataset.v});
+for (const b of $('logKind').children) b.onclick = () => {
+  kind = b.dataset.v;
+  for (const x of $('logKind').children) x.setAttribute('aria-pressed', x === b);
+  addLines(all, true);
+};
+const copy = (b, text) => navigator.clipboard.writeText(text).then(() => { const was = b.textContent; b.textContent = '已复制'; setTimeout(() => { b.textContent = was; }, 1200); });
+$('bCopy').onclick = e => copy(e.target, all.filter(wanted).join('\n'));
+$('bUrl').onclick = e => copy(e.target, BOOT.overlay);
+addEventListener('keydown', e => { if (e.key === 'Escape') panel(''); });
+addEventListener('beforeunload', e => { if (S && S.status !== 'idle' && fails < 8) e.preventDefault(); });
+
+/* ---------- asking ---------- */
+async function ask(){
+  try{
+    const r = await fetch(`/state?after=${seen}&k=${KEY}`);
+    if (!r.ok) throw r.status;
+    const x = await r.json();
+    if (x.count < seen){ all = []; seen = 0; }
+    const add = x.count > seen ? x.lines : [];
+    seen = x.count;
+    all.push(...add);
+    if (all.length > 3000) all = all.slice(-2500);
+    if (add.length && !$('log').hidden) addLines(add);
+    S = x;
+    fails = 0;
+    render();
+  }catch(e){ if (typeof e !== 'number' && !(e instanceof TypeError)) console.error(e); fails++; }
+  show('gone', fails >= 8);
+}
+$('ver').textContent = (BOOT.model.match(/V\d+/i) || [''])[0];
+$('weights').textContent = BOOT.weights;
+$('overlay').textContent = BOOT.overlay;
+for (const e of document.querySelectorAll('.live')) e.hidden = !BOOT.overlay;
+(async function loop(){ await ask(); setTimeout(loop, 250); })();
+</script>
+</body>
+</html>

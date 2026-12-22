@@ -25,6 +25,7 @@ from fixed_ui import FixedUI
 from board import BoardPlay
 from hands import Hands, Hold, Redo
 from memory_play import MemoryPlay
+import resume
 import summons
 
 Old = live.LiveController       # only the few methods named below are taken from it
@@ -206,7 +207,7 @@ class Controller(BoardPlay, MemoryPlay):
         self.mem = mem_state.MemStateSync(log_fn=live.log)
         self._ui_history, self._ui_telemetry_path = [], str(RUN / "ui_telemetry.json")
         self._preview_cache, self._hx_cell_centers = {}, {}
-        self.hands = Hands(dev, vis, self.mem, self.mem_live, live.log, self.tiles, lambda: summons.listed(self.mem.state))
+        self.hands = Hands(dev, vis, self.mem, self.mem_live, live.log, lambda: summons.listed(self.mem.state))
         self.hands.record = self._record
 
     @staticmethod
@@ -243,9 +244,10 @@ class Controller(BoardPlay, MemoryPlay):
         return Old._emit_ui_telemetry(self, g, scr, decision, phase_label)
 
     def _record(self, phase, what, ok, before, after, **more):
-        """the two pictures of every touch, for looking at later"""
+        """Every touch is written down. The pictures only of those that memory did not answer: all of them were 2 GB a game, and filled the
+        disk in the middle of the third one (12-20)."""
         self.audit.record_step(rnd=self.mem.state.round_num, phase=phase, action_name=what, model_output=more, expected={}, actual={}, verified=ok,
-                               mismatch="" if ok else "内存里没有结果", recovery="none" if ok else "retry", before_img=before, after_img=after)
+                               mismatch="" if ok else "内存里没有结果", recovery="none" if ok else "retry", before_img=None if ok else before, after_img=None if ok else after)
 
     # ---------------- What the simulator and the network are told ----------------
     def build_bridge_state(self, g, scr, st_round):
@@ -380,7 +382,10 @@ class Controller(BoardPlay, MemoryPlay):
         if st.round_num != HIDDEN_ROUND:
             self._core_said = ""
             return None
-        core = known_core(st.hidden_boss_id, [e.enemy_key for e in st.next_enemies])
+        told, enemies = (self.g or {}).get("core15"), [e.enemy_key for e in st.next_enemies]
+        core = known_core(st.hidden_boss_id or told, enemies)
+        if core is None and not enemies and told in CORES:      # connected again in this very prep: the book of this match still has the id (12-20)
+            core = told
         if self._core_said != core:
             self._core_said = core
             live.log(f"[隐秘核心] 场上是 {CORES[core][0]}（{core}），第 15 回合按它摆位" if core else "[隐秘核心] 没认出是哪一个，第 15 回合按固定占位摆位")
@@ -1017,7 +1022,7 @@ def configure():
     live.HongxueVisionBridge = NoBridge
     live.FastDevice, live.DecisionAuditor = fast.Device, fast.Auditor
     live.log = _ops15_log
-    mem_state.ProtocolDecoder = summons.RecordingDecoder
+    mem_state.ProtocolDecoder, mem_state.MuMuStreamTailer = summons.RecordingDecoder, resume.LiveTailer
 
 
 def skills_to_set():
@@ -1044,6 +1049,8 @@ def play(dev, games, fresh, hello, ask):
             if fresh:
                 Path(live.STATE_FILE).unlink(missing_ok=True)
             ctrl.audit.start_new_game(run_tag=f"g{i + 1}_{dev.backend}")
+            if (gb := fast.free_gb(RUN)) < 2 * fast.Auditor.LOW:
+                live.log(f"⚠ 存档所在的盘只剩 {gb:.1f} GB：不到 {fast.Auditor.LOW:.0f} GB 就不再存截图，全满时这局的结果写不进存档")
             live.log(f"========== 开始第 {i + 1}/{games} 局 | 审计目录={ctrl.audit.run_dir} ==========")
             res = ctrl.play_match()
             live.log(f"========== 第 {i + 1}/{games} 局结果: {res} | {ctrl.audit.summary_str()} ==========")

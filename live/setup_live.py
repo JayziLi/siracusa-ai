@@ -5,10 +5,11 @@
 - v042/Stronghold-Protocol    复刻版 v0.4.2 的固定版本，再打上 v042.patch（我们对它的改动）
 - downloads/alpha-ark         AlphaArk 的固定版本
 - downloads/alpha-models      AlphaArk 的摆位打分模型
-- downloads/icons             认界面用的两个图标，来自公开的素材镜像
+- downloads/icons             认界面用的两个图标，和控制台里的干员头像，来自公开的素材镜像
 
 下载的文件都核对指纹，重复运行会跳过已经有的。"""
 import hashlib
+import json
 import subprocess
 import urllib.parse
 import urllib.request
@@ -50,12 +51,12 @@ def repo(url, commit, to, patch):
     (d / ".ready").write_text(commit, encoding="utf8")
 
 
-def file(url, to, sha256):
+def file(url, to, sha256, say=print):
     path = HERE / to
     if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == sha256:
-        print("已有", to)
+        say("已有", to)
         return
-    print("下载", to, flush=True)
+    say("下载", to)
     with urllib.request.urlopen(urllib.parse.quote(url, safe=":/"), timeout=120) as r:
         b = r.read()
     if hashlib.sha256(b).hexdigest() != sha256:
@@ -64,9 +65,22 @@ def file(url, to, sha256):
     path.write_bytes(b)
 
 
+def faces():
+    """干员头像只给控制台看，缺了界面上就写名字，不影响打牌"""
+    d = json.loads((HERE / "config/avatars.json").read_text(encoding="utf8"))
+    print(f"干员头像 {len(d['files'])} 张", flush=True)
+    try:
+        for k, sha in d["files"].items():
+            file(f"https://raw.githubusercontent.com/ArknightsAssets/ArknightsAssets2/{d['commit']}/assets/dyn/arts/charavatars/{k}.png",
+                 f"downloads/icons/avatar/{k}.png", sha, say=lambda *_: None)
+    except OSError as e:
+        print("头像没有下全，不影响使用。重新运行会接着下：", e)
+
+
 if __name__ == "__main__":
     for x in REPOS:
         repo(*x)
     for x in FILES:
         file(*x)
+    faces()
     print("完成")

@@ -4,12 +4,13 @@ come back after a facing swipe).
 
   Device    the same picture, converted faster; a picture less than 20 ms old is not taken again unless a touch came after it
             and a finger that carries something which cannot be taken back does not let go of it half way (12-19)
-  Auditor   the two PNG files of a verified action (about 90 ms each) are written by a thread of their own
+  Auditor   the two PNG files of an action that failed (about 90 ms each) are written by a thread of their own, and none when the disk is nearly full
   raise_priority   the model ran below normal priority, so it waited for seconds whenever an evaluation kept all cores busy
 """
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import os
+import shutil
 import threading
 import time
 
@@ -83,13 +84,22 @@ class Device(mumu_io.FastDevice):
         return super().touch_up()
 
 
+def free_gb(folder):
+    """GB that are free on the disk of this folder"""
+    try:
+        return shutil.disk_usage(folder).free / 2 ** 30
+    except OSError:
+        return 0.
+
+
 class Auditor(audit.DecisionAuditor):
     """One thread, so the files appear in order; at the end of the program Python waits for those still to be written."""
     _pool = ThreadPoolExecutor(1, "audit-png")
     _room = threading.BoundedSemaphore(24)          # 6 MB a picture
+    LOW = 2.                                        # GB: what is left on the disk is for the books of the games, not for pictures (12-20: it was full)
 
     def _save_png(self, img, filename):
-        if not self.enabled or img is None:
+        if not self.enabled or img is None or free_gb(self.run_dir) < self.LOW:
             return None
         if not self._room.acquire(blocking=False):
             return super()._save_png(img, filename)

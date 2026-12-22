@@ -98,13 +98,24 @@ class World:
 
 
 # ------------------------------------------------------------------------------------------------ what goes wrong
+# What the player's eyes can get wrong, and how: 0 the thing is there and is not recognised, 1 it is seen where it is not. -1: the other side.
+# Left out is what nothing but the picture can tell: the pages before the first round, and that the page with the result has come.
+LIES = {"shop=0": 1., "shop=1": 1., "down=0": 1., "down=1": 1., "holding=0": 1., "holding=1": 1., "panel=0": 1., "panel=1": 1., "ring=0": 1., "ring=1": 1., "busy=0": 1., "busy=1": 1.,
+        "asks=0": 1., "asks=1": 1., "draft=0": 1., "draft=1": 1., "cancel=0": 1., "cancel=1": 1., "pick=0": 1., "pick=1": 1., "gold=0": 1., "gold=1": 1., "round=0": 1., "round=1": 1.,
+        "bar=0": 1., "bar=-1": 1., "dialog=0": 1., "dialog=1": .001, "result=1": .003, "relogin=1": .003}
+
+
+CANCEL = {9: (-237, -228), 10: (-228, -217), 11: (-220, -207), 12: (-196, -195)}          # 点击取消, from the tile: measured on eight real pictures (row 10 in between)
+PAIRS = [(a, b) for i, a in enumerate(LIES) for b in list(LIES)[i + 1:] if a.split("=")[0] != b.split("=")[0]]
+
+
 class Trouble(SimpleNamespace):
-    """every number is a probability, per touch or per occasion"""
-    NONE = dict(lost=0., no_pick=0., swipe_lost=0., beside=0., late=0., dialog=0., collapse=0., draws_back=0., memory=0., forgets=0., half=0., confirm=0.,
+    """every number is a probability, per touch or per occasion. eyes: that one of LIES holds for a round; lies: those that hold for the whole game"""
+    NONE = dict(lies=(), pairs=0, eyes=0., relink=0., lost=0., no_pick=0., swipe_lost=0., beside=0., late=0., dialog=0., collapse=0., draws_back=0., memory=0., forgets=0., half=0., confirm=0.,
                 noisy_slot=0., gold_blind=0., inspect=0., shot=0., human=0., kill=0., human_rounds=0., no_swap=0., ring_blind=0., bar_blind=0., opening=0., bridge=0., no_layout=0., model=0.)
-    REAL = dict(NONE, lost=.01, no_pick=.02, swipe_lost=.02, beside=.005, late=.02, dialog=.001, collapse=.005, memory=.001, forgets=.7, half=.2, confirm=.1,
+    REAL = dict(NONE, relink=.04, lost=.01, no_pick=.02, swipe_lost=.02, beside=.005, late=.02, dialog=.001, collapse=.005, memory=.001, forgets=.7, half=.2, confirm=.1,
                 noisy_slot=.3, gold_blind=.02, inspect=.01, ring_blind=.05, bar_blind=.3)
-    HARD = dict(NONE, lost=.05, no_pick=.08, swipe_lost=.08, beside=.04, late=.10, dialog=.004, collapse=.02, draws_back=.02, memory=.003, forgets=.8, half=.3, confirm=.3,
+    HARD = dict(NONE, relink=.08, lost=.05, no_pick=.08, swipe_lost=.08, beside=.04, late=.10, dialog=.004, collapse=.02, draws_back=.02, memory=.003, forgets=.8, half=.3, confirm=.3,
                 noisy_slot=.5, gold_blind=.06, inspect=.03, shot=.0002, human=.5, kill=.25, human_rounds=.3, no_swap=.5, ring_blind=.1, bar_blind=.3, opening=1., bridge=.0005, no_layout=.01, model=.0002)
 
 
@@ -126,13 +137,15 @@ LIT[..., 1] = 200
 class Client:
     def __init__(self, world, seed, trouble, opening=False):
         self.world, self.rng, self.x, self.clock = world, random.Random(seed), trouble, Clock()
-        self.seed, self.swap = seed, self.rng.random() >= trouble.no_swap
+        self.seed, self.swap, self.usual = seed, self.rng.random() >= trouble.no_swap, (trouble.dialog, trouble.confirm)
         self.screen, self.view, self.seen, self.phase, self.version, self.epoch = "loading", None, None, 0, 0, 0
         self.shop_at, self.gold_at, self.collapsed, self.dialog, self.asks, self.inspect = 0., 0., False, False, False, False
         self.held = self.facing = self.finger = self.chosen = self.sel = self.armed = None
         self.draft, self.over, self.busy, self.broken = None, None, 0., False
         self.log, self.strays, self.count, self.boards, self.reg = [], [], {}, [], []
         self.side = self.rng.choice((1, 1, 1, -1))
+        self.eye, self.lies = random.Random(seed * 7919 + 1), {}
+        self._eyes()
         self.on_start = None                        # called with (origin, view) when a fight begins
         self.round_at = 0.
         self.quiet = False                          # no human, no kill: while the harness itself is at work
@@ -145,6 +158,8 @@ class Client:
     # ---- small things
     def n(self, what):
         self.count[what] = self.count.get(what, 0) + 1
+        if self.tell and what[:4] != "did ":
+            self.tell(f"    ({what})")
 
     def p(self, what):
         return self.rng.random() < getattr(self.x, what)
@@ -176,11 +191,29 @@ class Client:
                 self.draft, self.phase, self.screen = None, 3, "prep"
                 self.shop_at = self.clock.t + self.u(.4, .9)
                 self.collapsed = self.p("collapse")
+                if self.p("relink"):                        # the fight is over, and the memory of the match lies somewhere else (R15 of 12-20)
+                    self.n("memory lost between two rounds")
+                    self.broken_memory = True
                 self._plan_round()
         self.clock.at(dt, show)
 
+    def _eyes(self):
+        """what the eyes get wrong from now on, until the next round: always, or every second or tenth time"""
+        self.lies, always = {}, self.x.lies
+        if self.x.pairs:                            # every round of every game another two of them at once
+            r = self.view["round"] if self.view else 1
+            always = PAIRS[((self.seed - 1) * 15 + r - 1) % len(PAIRS)]
+            if self.tell:
+                self.tell(f"    (R{r}: the eyes are wrong about {' and '.join(always)})")
+            self.x.dialog, self.x.confirm = .006 if "dialog=0" in always else self.usual[0], .5 if any(q[:4] == "asks" for q in always) else self.usual[1]
+        for q in (*always, *(k for k in LIES if self.eye.random() < self.x.eyes)):
+            q, _, p = q.partition("@")
+            what, value = q.split("=")
+            self.lies[what] = int(value), float(p or (LIES[q] if q in always else LIES[q] * self.eye.choice((1., 1., .5, .1))))
+
     def _plan_round(self):
         """what will happen in this prep besides the player"""
+        self._eyes()
         r = self.view["round"]
         if self.p("human") and self.rng.random() < .35:
             for _ in range(self.rng.choice((1, 1, 2, 4))):
@@ -196,7 +229,7 @@ class Client:
     def _kill(self):
         self.dead = True
 
-    dead = False
+    dead, tell = False, None
 
     def human(self, r):
         """somebody else's finger: any legal thing"""
@@ -475,7 +508,7 @@ class Client:
         item = next((q for q in self.seen["items"] if q["slot"] == slot), None) if slot is not None else None
         hit = dict(kind="item", uid=item["uid"], id=item["id"]) if item else self.who(x0, y0)
         if not hit:
-            self.n("grasped nothing")
+            self.n(f"grasped nothing")
             return
         if self.p("no_pick"):
             self.n("not picked up")
@@ -532,6 +565,8 @@ class Client:
             if h["kind"] == "token" or h["u"]["on"] or not any(q for q in v["units"] if not q["on"] and q["slot"] == s):
                 self.send(dict(do="move", uid=h["uid"], to=dict(area="hand", idx=s)))
             return
+        if self.tell and not (c and c in self.cells_for(h)):
+            self.tell(f"    (no place for #{h['uid']} at {c}: {self.seen['spots'].get(c and f'{c[0]},{c[1]}')})")
         if c and self.p("beside"):
             self.n("landed beside")
             c = (c[0], c[1] + self.rng.choice((-1, 1)))
@@ -539,7 +574,7 @@ class Client:
             if h["u"].get("id", "").endswith("vigil_wolf"):     # no diamond for a wolf (recording of 12-19)
                 return self.send(dict(do="move", uid=h["uid"], to=dict(area="board", row=c[0], col=c[1]), dir="RIGHT"))
             xy = self.drag_xy(*c)
-            self.facing = dict(uid=h["uid"], cell=c, xy=xy, cancel=(int(xy[0]) - 150, int(xy[1]) - 110), u=h["u"])
+            self.facing = dict(uid=h["uid"], cell=c, xy=xy, cancel=(int(xy[0]) + CANCEL[c[0]][0], int(xy[1]) + CANCEL[c[0]][1]), u=h["u"])
 
     def turn(self, f):
         """a swipe in the diamond, or its 点击取消"""
@@ -723,29 +758,39 @@ class Dev(mumu_io.FastDevice):
 class Digits:
     def read(self, img, box, dark=None):
         s = img.s
-        return {tuple(ROUND_BOX): s.round, tuple(LP_BOX): s.lp, tuple(GOLD_BOX): s.gold}.get(tuple(box))
+        return {tuple(ROUND_BOX): s.round if s.round != 15 else None, tuple(LP_BOX): s.lp, tuple(GOLD_BOX): s.gold}.get(tuple(box))
 
 
 class Vis(FixedUI):
     """the marks are found where the make-believe client says they are; the geometry is the real one"""
-    def __init__(self):
+    def __init__(self, client=None):
+        self.c = client
         self.reset_cache()
         self.reset_camera()
         self.digits, self.upx, self.cards_x, self._last_up_info = Digits(), 100, list(CARD_X_ALL), (100, False, None)
 
-    read_gold = lambda self, img: img.s.gold
+    def say(self, what, truth, no=False, yes=True):
+        """what is made of the truth"""
+        c = self.c
+        q = c and c.lies.get(what)
+        if not q or c.eye.random() >= q[1]:
+            return truth
+        c.lied = getattr(c, "lied", 0) + 1
+        return yes(truth) if q[0] and callable(yes) else yes if q[0] else no
+
+    read_gold = lambda self, img: self.say("gold", img.s.gold, None, 7)
     numrec = lambda self, img, box, *a: self.digits.read(img, box)
     shop_key = lambda self, img: None if img.s.gold is None else (img.s.gold,)
-    sync_timeout = staticmethod(lambda img: img.s.dialog)
-    cancel_button = staticmethod(lambda img: None if img.s.dialog else img.s.facing)
-    is_holding_unit = staticmethod(lambda img: img.s.holding)
+    sync_timeout = lambda self, img: self.say("dialog", img.s.dialog)
+    cancel_button = lambda self, img: self.say("cancel", None if img.s.dialog else img.s.facing, None, lambda q: q or (700, 400))       # where there is a real one it is the one that is found
+    is_holding_unit = lambda self, img: self.say("holding", img.s.holding)
     has_green_tiles = staticmethod(lambda img: bool(img.s.green))
-    has_blue_hp_bar = staticmethod(lambda img: img.s.inspect)
+    has_blue_hp_bar = lambda self, img: self.say("panel", img.s.inspect)
     is_inspect_open = staticmethod(lambda img: img.s.inspect and not img.s.holding)
-    has_band_command_ready = staticmethod(lambda img: img.s.ring)
+    has_band_command_ready = lambda self, img: self.say("ring", img.s.ring)
     holding_equipment = staticmethod(lambda img: img.s.item)
-    submitting = staticmethod(lambda img: img.s.busy)
-    boss_bar_side = staticmethod(lambda img: img.s.bar)
+    submitting = lambda self, img: self.say("busy", img.s.busy)
+    boss_bar_side = lambda self, img: self.say("bar", img.s.bar, None, lambda q: q and -img.s.side)
     green_tiles = staticmethod(lambda img: [(int(x), int(y)) for x, y in img.s.green])
     opening_enabled = staticmethod(lambda img: True)
     level20 = staticmethod(lambda img: True)
@@ -763,17 +808,17 @@ class Vis(FixedUI):
     def update_cam(self, img):
         return 0., 0.
 
-    def fit_dcam(self, img, cells):
-        self.dcam[0], self.dcam_needs_fit = float(img.s.cam[1]), False
-
     def is_shop_open(self, img):
-        return img.s.kind == "prep" and img.s.shop == "open" and not img.s.dialog and not img.s.asks
+        truth = img.s.kind == "prep" and img.s.shop == "open" and not img.s.dialog and not img.s.asks
+        return self.say("shop", truth) if img.s.kind in ("prep", "draft", "battle") else truth
 
     def is_shop_collapsed(self, img):
-        return img.s.kind == "prep" and img.s.looks_down and not img.s.dialog and not img.s.asks
+        truth = img.s.kind == "prep" and img.s.looks_down and not img.s.dialog and not img.s.asks
+        return self.say("down", truth) if img.s.kind in ("prep", "draft", "battle") else truth
 
     def choice_confirm(self, img, slot):
-        return ((480, 960, 1440)[slot] + 21, 731) if img.s.kind == "draft" and img.s.sel == slot and not img.s.dialog else None
+        at = (480, 960, 1440)[slot] + 21, 731
+        return self.say("pick", at if img.s.kind == "draft" and img.s.sel == slot and not img.s.dialog else None, None, at)
 
     def group(self, img):
         x = (350, 995)[img.s.group]
@@ -786,21 +831,24 @@ class Vis(FixedUI):
         return img.s.stage == 2
 
     def detect_phase(self, img):
+        """in the order of the real one"""
         s = img.s
-        if s.dialog:
+        if self.sync_timeout(img):
             raise SyncTimeout
-        if s.asks:
-            return "confirm_ready", {}
-        if s.kind == "prep":
-            if self.is_shop_open(img) and s.gold is not None:
-                return "prep", dict(round=s.round, shop_open=True)
-            if self.is_shop_collapsed(img):
-                return "prep", dict(round=s.round, shop_open=False)
-            return "unknown", {}
-        if s.kind == "draft":
+        shown = self.say("round", s.round if s.round != 15 else None, None, (s.round or 1) + 1)
+        if self.is_shop_open(img) and self.read_gold(img) is not None:
+            return "prep", dict(round=shown, shop_open=True)
+        if self.is_shop_collapsed(img):
+            return "prep", dict(round=shown, shop_open=False)
+        on = s.kind in ("prep", "draft", "battle")
+        if self.say("draft", s.kind == "draft" and not s.dialog) if on else False:
             return "tactical_choice", {}
-        if s.kind == "result":
+        if self.say("asks", s.asks) if on else False:
+            return "confirm_ready", {}
+        if self.say("result", s.kind == "result", True, True) and (on or s.kind == "result"):
             return "result", dict(win=s.win, done=s.done)
+        if on:
+            return ("relogin", {}) if self.say("relogin", False) else ("unknown", {})
         return (s.kind, {}) if s.kind in ("solo", "difficulty", "briefing", "strategy_select", "diy_squad") else ("unknown", {})
 
 
@@ -856,7 +904,7 @@ class Mem(mem_state.MemStateSync):
                 r = c.seen["round"]
                 gone = r >= 2 and c.p("forgets") and not c.remembers    # the packet that opened the match has been overwritten
                 c.remembers = False
-                half = r if not gone and r >= 2 and c.phase == 3 and c.p("half") else None
+                half = r if not gone and r >= 2 and c.phase == 3 and (c.p("half") or r == 15 and c.x.half) else None
                 c.n("attached" + (" without the opening" if gone else " without the round" if half else ""))
                 t = Tailer(c, self, not gone, half)
                 self._pending_attach = 4321, t, SimpleNamespace(addr=1, sbuf_addr=1, ring_start=None, ring_size=0, is_midmatch=gone), mem_state.ProtocolDecoder(self.mcat)

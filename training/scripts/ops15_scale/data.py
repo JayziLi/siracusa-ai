@@ -256,6 +256,7 @@ def brief(z):
                 past=z.get('unitRows') or [], reh={x['r']: shown(x['rehearsal']) for x in z['roundLog'] if x.get('rehearsal')}, top=max(act, key=act.get, default=None), rival=max([v for k, v in act.items() if k in MAINS and k != gp.MAIN], default=0),
                 over=max([v for k, v in act.items() if k != gp.MAIN], default=0), six=s[1] >= 2 and bool(s[3]), act15=bool(r15 and r15['bonds'].get(gp.MAIN, [0]*4)[3]),
                 curve=[[x['r'], *(x['bonds'].get(gp.MAIN, [0]*4)[i] for i in (0, 2, 3))] for x in z['roundLog'] if 'bonds' in x],
+                life=[(x['r'], x['lp']) for x in z['roundLog'] if 'lp' in x],
                 way=[(x['r'], *way(x['bonds'])) for x in z['roundLog'] if 'bonds' in x], dash=[(x['r'], *dash(x['bonds'])) for x in z['roundLog'] if 'bonds' in x], mix=[(x['r'], *mix(x['bonds'])) for x in z['roundLog'] if 'bonds' in x])
 
 
@@ -599,6 +600,15 @@ def left(t, cap, limit):
     return 2*u/(1+u)
 
 
+def haste(t, w):
+    """What the speed of a won boss fight is worth. D83, the user: how fast the bosses fall, that is the whole team's DPS, counts as much as winning.
+    With `pace` it is the logarithm of the team's DPS, 1 for a boss that falls within `pace` seconds and 0 for one at the countdown's end: so
+    twice the DPS is worth the same at any level, and a boss with more life only shifts it. Without `pace` it is left."""
+    if not w.get('pace'):
+        return left(t, w['cap'], w['limit'])
+    return min(1., max(0., float(np.log(w['limit']/max(t, 1.))/np.log(w['limit']/w['pace']))))
+
+
 def reward(g, w):
     """The return of a game. `w`: RACE's weights, or ONLINE_REWARD's, which give online.reward."""
     ok, main = g['hidden'], g['main']
@@ -607,7 +617,7 @@ def reward(g, w):
         r = w['surv']*s*(s+1)/182+w['gate']*g['reached']+w['leader']*(1. if g['cleared'] else share if s == 13 else 0.)     # `main` comes with the rounds
         if g['reached']:
             q = w['whole']*kept(g, w['since'])+(1-w['whole'])*sum(x for _, x in leads(g, w))/(16-w['since'])
-            r += (w['hcOther']+(w['hcMain']-w['hcOther'])*q)*(1+w['bonus']*left(g['time'], w['cap'], w['limit']) if ok else w['lose']*share)
+            r += (w['hcOther']+(w['hcMain']-w['hcOther'])*q)*(1+w['bonus']*haste(g['time'], w) if ok else w['lose']*share)
         return r
     if w.get('kind') == 'sira':
         s, share, q = min(13, g['rounds']), g['share'] or 0., lead(g)
@@ -630,7 +640,7 @@ def reward(g, w):
 
 def paid(g, w):
     """What a game earns on the way, when R14's leader falls: it is no part of `reward`, the return at the end."""
-    return w['swift']*left(g['btime'], w['cap'], w['limit']) if w.get('swift') and g['cleared'] else 0.
+    return w['swift']*haste(g['btime'], w) if w.get('swift') and g['cleared'] else 0.
 
 
 def steps(g, w):
