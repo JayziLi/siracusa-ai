@@ -261,6 +261,7 @@ fn wake(m: &MRef, b: &mut Battle, unit: UId, e: UId) {
 
 pub fn morphs(b: &mut Battle, u: UId) -> Kit {
     if crate::devfix::on(crate::devfix::MEPHIS) { return morphs_dev(b, u); }
+    if crate::devfix::on(crate::devfix::R042) { return morphs_r042(b, u); }
     let chess = b.units[u].def.op().raw.clone();
     let (t0, t1) = (talent_bb(&chess, 0), talent_bb(&chess, 1));
     let (b1, b2, b3) = (bb_of(&chess, S1), bb_of(&chess, S2), bb_of(&chess, S3));
@@ -473,6 +474,355 @@ pub fn morphs(b: &mut Battle, u: UId) -> Kit {
                         b4.deal_hp_lose_from(g, amount * ghost_scale / res, None, tags.to_vec(), true, false, Some(&o));
                     }));
                 }), -4000.0, Owner::Unit(unit), false);
+            }
+        })),
+        trait_: None,
+        generic: false,
+        from_tokens: false,
+    }
+}
+// ======================================================================================================================
+// SH_DEV_FIXES=r042 (part of `v042`): release 0.4.2's own op-morphs.js (v042/Stronghold-Protocol/server/sim/content/kits/
+// ops/op-morphs.js), ported line by line (2026-12-25, OPS15 D91). Neither the kit above nor dev's below is this one:
+// - 卡尔顿 is the plain token (no 禁疗, no `fatal` hook): it dies, and its rebirth is a queued job;
+// - a stack adds block_cnt only, without a limit: the fewest stacks, then the lowest HP, then the earliest deploySeq;
+// - the crash is a `morphs:crash` buff at once on a random foe within range_radius (never on one that holds it);
+// - S1's scale is base + extra × stacks, at the cast; S3's opening summons are immediate;
+// - 噩梦 is a marker beside the sleep (never instead of it), its wake burst at the marker's expiry only.
+/// a queued job: 'summon' | 'rebirth' (never a stack) | 'extra' (no stack when only the tile is missing)
+#[derive(Clone, Copy, PartialEq)]
+enum RKind { Summon, Rebirth, Extra }
+#[derive(Clone, Copy)]
+struct RJob { kind: RKind, hint: Option<(i32, i32)>, avoid: Option<i32> }
+#[derive(Default)]
+struct RSt { queue: std::collections::VecDeque<RJob>, ghosts: Vec<UId>, s1: f64, timer: Option<SchedRef>, pen: Vec<(UId, f64)> }
+struct R {
+    base_cap: f64, block_per: f64, radius: f64, rebirth_p: f64, rebirth_by_her: f64, trait_scale: f64, s2_add: f64, s3_add: f64,
+    crash_scale: f64, crash_every: f64, crash_dur: f64, pen_per: f64, pen_max: f64, s1_max: f64, s3_spawn_prob: f64, wake_scale: f64,
+    st: RefCell<RSt>,
+}
+type RRef = Rc<R>;
+impl R {
+    fn ghosts_up(&self, b: &Battle) -> Vec<UId> { self.st.borrow().ghosts.iter().copied().filter(|&g| up(b, g)).collect() }
+    fn has_ghost(&self, g: UId) -> bool { self.st.borrow().ghosts.contains(&g) }
+    fn cap_of(&self, b: &Battle, unit: UId) -> f64 {
+        self.base_cap + (if skill_on(b, unit, S2) { self.s2_add } else { 0.0 }) + (if skill_on(b, unit, S3) { self.s3_add } else { 0.0 })
+    }
+}
+fn r_stacks(b: &Battle, g: UId) -> f64 { b.units[g].mem.get("morphsStacks").and_then(|x| x.as_f64()).unwrap_or(0.0) }
+/// makeGhost
+fn r_make_ghost(m: &RRef, b: &mut Battle, unit: UId, r: i32, c: i32) -> bool {
+    let dir = b.units[unit].dir;
+    match b.spawn_token_with(unit, KALTON, r, c, SpawnOpts { dir: Some(dir), any_source: true, ..Default::default() }) {
+        Some(g) => { m.st.borrow_mut().ghosts.push(g); true }
+        None => false,
+    }
+}
+/// stackOne
+fn r_stack_one(m: &RRef, b: &mut Battle) {
+    if !(m.block_per > 0.0) { return; }
+    let mut best: Option<(UId, f64, f64, f64)> = None;
+    for g in m.ghosts_up(b) {
+        let k = (g, r_stacks(b, g), b.units[g].hp, b.units[g].deploy_seq as f64);
+        if best.map(|x| (k.1, k.2, k.3) < (x.1, x.2, x.3)).unwrap_or(true) { best = Some(k); }
+    }
+    let (g, n) = match best { Some(x) => (x.0, x.1 + 1.0), None => return };
+    b.units[g].mem.insert("morphsStacks".into(), n.into());
+    let mut bs = BuffSpec::new(STACK_KEY); bs.mods = Some(mods(&[("blockCnt", n * m.block_per)])); bs.persist = true; bs.allow_dead = true;
+    bs.refresh = Some(Refresh::Replace); bs.tags = vec!["talent".into()];
+    b.add_buff(g, bs);
+}
+/// a random free tile of her range and a 卡尔顿 on it
+fn r_random(m: &RRef, b: &mut Battle, unit: UId, avoid: Option<i32>) -> bool {
+    let opts = d_spawn_tiles(b, unit, avoid);
+    match b.rng.pick_idx(opts.len()) { Some(i) => r_make_ghost(m, b, unit, opts[i].0, opts[i].1), None => false }
+}
+/// step: one queued job
+fn r_step(m: &RRef, b: &mut Battle, unit: UId) {
+    let job = match m.st.borrow_mut().queue.pop_front() { Some(j) => j, None => return };
+    if (m.ghosts_up(b).len() as f64) < m.cap_of(b, unit) {
+        let hinted = job.hint.filter(|&(r, c)| job.avoid != Some(tile_key(r, c)) && d_tile_ok(b, unit, r, c, false));
+        let made = match hinted { Some((r, c)) => r_make_ghost(m, b, unit, r, c), None => r_random(m, b, unit, job.avoid) };
+        if made || job.kind != RKind::Summon { return; }
+    }
+    if job.kind != RKind::Rebirth { r_stack_one(m, b); }
+}
+/// queue
+fn r_queue(m: &RRef, b: &mut Battle, unit: UId, job: RJob) {
+    m.st.borrow_mut().queue.push_back(job);
+    if m.st.borrow().timer.is_some() { return; }
+    let m2 = m.clone();
+    let t = b.every(D_QUEUE_EVERY, Rc::new(move |bt: &mut Battle, sc: &SchedRef| {
+        if !up(bt, unit) || m2.st.borrow().queue.is_empty() {
+            let mut st = m2.st.borrow_mut(); st.queue.clear(); sc.borrow_mut().cancelled = true; st.timer = None; return;
+        }
+        r_step(&m2, bt, unit);
+    }), Owner::Unit(unit), false);
+    m.st.borrow_mut().timer = Some(t);
+}
+/// crash
+fn r_crash(m: &RRef, b: &mut Battle, unit: UId, g: UId) {
+    let (scale, dur) = (m.crash_scale, m.crash_dur);
+    if !(scale > 0.0) || !(dur > 0.0) || !(m.radius > 0.0) { return; }
+    let (x, y) = (b.units[g].x, b.units[g].y);
+    let foes = b.foes_in_radius(x, y, m.radius, true);
+    let e = match b.rng.pick_idx(foes.len()) { Some(i) => foes[i], None => return };
+    if b.units[e].find_buff(D_CRASH_KEY).is_some() { return; }
+    let mut bs = BuffSpec::new(D_CRASH_KEY); bs.source = Some(unit); bs.duration = Some(dur); bs.interval = m.crash_every;
+    bs.refresh = Some(Refresh::Keep); bs.tags = vec!["talent".into()];
+    bs.on_tick = Some(Rc::new(move |b2: &mut Battle, tgt: UId, _bf: &BuffRef, _dt: f64| {
+        if !b2.units[tgt].alive || !up(b2, unit) { return; }
+        let atk = b2.units[unit].s().atk;
+        b2.deal_damage(Some(unit), tgt, DmgOpts { amount: atk * scale, typ: "arts".into(), tags: vec!["talent".into(), "morphs:crash".into()], ..Default::default() });
+    }));
+    b.add_buff(e, bs);
+}
+/// her own 噩梦 marker on `e`
+fn r_marker(b: &Battle, unit: UId, e: UId) -> Option<BuffRef> {
+    let key = format!("{}:{}", D_NIGHT_PREFIX, b.units[unit].id);
+    b.units[e].buffs.iter().find(|x| { let x = x.borrow(); x.key == key.as_str() && x.source == Some(unit) }).cloned()
+}
+/// syncNight
+fn r_sync_night(m: &RRef, b: &mut Battle, unit: UId, e: UId, duration: f64, entered: bool) {
+    if !b.units[e].alive || !(duration > 0.0) { return; }
+    if let Some(p) = r_marker(b, unit, e) {
+        let mut p = p.borrow_mut();
+        p.time_left = crate::jsmath::max(p.time_left, duration); p.duration = crate::jsmath::max(p.duration, duration);
+        return;
+    }
+    let mut bs = BuffSpec::new(&format!("{}:{}", D_NIGHT_PREFIX, b.units[unit].id)); bs.source = Some(unit); bs.duration = Some(duration);
+    bs.refresh = Some(Refresh::Keep); bs.flags = Some(Flags::of(&["sleep", "noBlock"])); bs.tags = vec!["skill".into()];
+    let (scale, radius) = (m.wake_scale, m.radius);
+    bs.on_expire = Some(Rc::new(move |bt: &mut Battle, tgt: UId, _bf: &BuffRef, _dt: f64| {
+        // wakeSplash
+        if !bt.units[tgt].alive || !up(bt, unit) || !(scale > 0.0) || !(radius > 0.0) { return; }
+        let amount = bt.units[unit].s().atk * scale;
+        let (x, y) = (bt.units[tgt].x, bt.units[tgt].y);
+        for v in bt.foes_in_radius(x, y, radius, true) {
+            if bt.units[v].alive { bt.deal_damage(Some(unit), v, DmgOpts { amount, typ: "arts".into(), is_skill: true, ignore_sleep: true, tags: vec!["skill".into(), "morphs:wake".into()], ..Default::default() }); }
+        }
+    }));
+    b.add_buff(e, bs);
+    if entered {
+        let hint = (crate::jsmath::round(b.units[e].y) as i32, crate::jsmath::round(b.units[e].x) as i32);
+        r_queue(m, b, unit, RJob { kind: RKind::Summon, hint: Some(hint), avoid: None });
+    }
+}
+
+fn morphs_r042(b: &mut Battle, u: UId) -> Kit {
+    let chess = b.units[u].def.op().raw.clone();
+    let (t0, t2) = (talent_bb(&chess, 0), talent_bb(&chess, 1));
+    let (b1, b2, b3) = (bb_of(&chess, S1), bb_of(&chess, S2), bb_of(&chess, S3));
+    let s3r = skill_rec(&chess, S3);
+    let m: RRef = Rc::new(R {
+        base_cap: num(t0.get("max_token_cnt"), 4.0), block_per: num(t0.get("block_cnt"), 1.0), radius: num(t2.get("range_radius"), 1.5),
+        rebirth_p: num(t0.get("spawn_prob"), 0.0), rebirth_by_her: num(t0.get("spawn_prob_morphs"), 1.0),
+        trait_scale: num(trait_bb(&chess).get("atk_scale"), 1.0),
+        s2_add: num(b2.get("talent@skill_token_cnt_add"), 0.0), s3_add: num(b3.get("talent@skill_token_cnt_add"), 0.0),
+        crash_scale: num(t2.get("damage_scale"), 0.0), crash_every: num(t2.get("interval"), 0.1), crash_dur: num(t2.get("damage_duration"), 0.5),
+        pen_per: num(t2.get("pen_per_stack"), 0.0), pen_max: num(t2.get("morphs_t_2[penetrate].max_stack_cnt"), 18.0),
+        s1_max: num(b1.get("max_stack_cnt"), 5.0), s3_spawn_prob: num(b3.get("talent@skill_spawn_prob"), 0.0),
+        wake_scale: num(b2.get("attack@wake_atk_scale"), 0.0),
+        st: RefCell::new(RSt::default()),
+    });
+
+    let s1 = { let m = m.clone(); let (base, extra) = (num(b1.get("base_atk_scale"), 0.0), num(b1.get("extra_atk_scale"), 0.0));
+        SkillSpec { kind: Some("charges".into()),
+            on_start: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
+                let unit = c.unit;
+                let stacks = std::mem::replace(&mut m.st.borrow_mut().s1, 0.0);
+                let scale = base + extra * stacks;
+                if !(scale > 0.0) { return; }
+                let amount = bt.units[unit].s().atk * scale;
+                let keys = bt.units[unit].range_keys.clone();
+                let mut rule = bt.units[unit].profile.as_ref().map(|p| p.rule()).unwrap_or_default(); rule.hit_sleep = true;
+                for e in bt.enemies_in_keys(&keys, Some(unit), Some(rule)) {
+                    bt.deal_damage(Some(unit), e, DmgOpts { amount, typ: "arts".into(), is_skill: true, ignore_sleep: true, tags: vec!["skill".into(), "morphs:s1".into()], ..Default::default() });
+                }
+                for g in m.ghosts_up(bt) {
+                    if keys.contains(&tile_key(bt.units[g].tile_r, bt.units[g].tile_c)) {
+                        bt.deal_damage(Some(unit), g, DmgOpts { amount, typ: "arts".into(), is_skill: true, tags: vec!["skill".into(), "morphs:s1".into()], ..Default::default() });
+                    }
+                }
+            })), ..Default::default() } };
+    let s2 = { let m1 = m.clone();
+        SkillSpec { kind: Some("duration".into()), mods: Some(mods(&[("atkPct", num(b2.get("atk"), 0.0)), ("aspd", num(b2.get("attack_speed"), 0.0))])),
+            targeting: Some(Targeting { max_targets: Some(99.0), ..Default::default() }),
+            on_start: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
+                set_hit_sleep(bt, c.unit, true);
+                for e in bt.enemies.clone() {
+                    if !bt.units[e].alive { continue; }
+                    let left = bt.units[e].find_buff("sleep").map(|x| x.borrow().time_left);
+                    if let Some(left) = left { r_sync_night(&m1, bt, c.unit, e, left, true); }
+                }
+            })),
+            on_end: Some(Rc::new(|bt: &mut Battle, c: &mut SkillCtx| {
+                set_hit_sleep(bt, c.unit, false);
+                for e in bt.enemies.clone() {
+                    if let Some(p) = r_marker(bt, c.unit, e) {
+                        if let Some(i) = bt.units[e].buffs.iter().position(|x| Rc::ptr_eq(x, &p)) { bt.remove_buff_at(e, i, true); }
+                    }
+                }
+            })),
+            ..Default::default() } };
+    let s3 = { let (m1, m2) = (m.clone(), m.clone());
+        let atk_scale = num(b3.get("attack@atk_scale"), 1.0); let splash = num(b3.get("attack@splash_atk_scale"), 0.0);
+        let max_t = crate::jsmath::max(1.0, num(b3.get("attack@max_target"), 2.0).floor());
+        let cnt = crate::jsmath::max(0.0, num(b3.get("spawn_cnt_start"), 0.0).floor()) as usize;
+        SkillSpec { kind: Some("duration".into()), mods: Some(mods(&[("atkPct", num(b3.get("atk"), 0.0))])),
+            targeting: Some(Targeting { range_grid: grid_of_json(s3r.as_ref().and_then(|r| r.get("rangeGrid")).filter(|v| !v.is_null())), max_targets: Some(max_t), ..Default::default() }),
+            attack: Some(ProfileOv { atk_scale: Some(atk_scale), max_targets: Some(max_t), dmg_type: Some("arts".into()),
+                on_hit: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
+                    let unit = c.unit;
+                    let target = match c.target { Some(t) if splash > 0.0 => t, _ => return };
+                    let amount = bt.units[unit].s().atk * splash;
+                    let r2 = m1.radius * m1.radius + 1e-9;
+                    let (x, y) = (bt.units[target].x, bt.units[target].y);
+                    for e in bt.foes_in_radius(x, y, m1.radius, true) {
+                        if e != target && bt.units[e].alive {
+                            bt.deal_damage(Some(unit), e, DmgOpts { amount, typ: "arts".into(), is_skill: true, ignore_sleep: true, tags: vec!["skill".into(), "morphs:s3splash".into()], ..Default::default() });
+                        }
+                    }
+                    for g in m1.ghosts_up(bt) {
+                        let (dx, dy) = (bt.units[g].x - bt.units[target].x, bt.units[g].y - bt.units[target].y);
+                        if dx * dx + dy * dy <= r2 {
+                            bt.deal_damage(Some(unit), g, DmgOpts { amount, typ: "arts".into(), is_skill: true, tags: vec!["skill".into(), "morphs:s3splash".into()], ..Default::default() });
+                        }
+                    }
+                })), ..Default::default() }),
+            // summonNow
+            on_start: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
+                for _ in 0..cnt {
+                    if (m2.ghosts_up(bt).len() as f64) >= m2.cap_of(bt, c.unit) || !r_random(&m2, bt, c.unit, None) { r_stack_one(&m2, bt); }
+                }
+            })),
+            ..Default::default() } };
+    let skill = select_spec(b, u, None, vec![(S1, s1), (S2, s2), (S3, s3)]);
+
+    let (sleep_p, sleep_dur) = (num(b2.get("attack@sleep_prob"), 0.0), num(b2.get("attack@sleep"), 0.0));
+    let s2_max = crate::jsmath::max(1.0, num(b2.get("attack@max_target"), 4.0).floor()) as usize;
+    let (share, ghost_scale) = (num(b3.get("damage_morphs_resistance"), 0.0), num(b3.get("damage_ghost_scale"), 0.0));
+    let (mt, mi) = (m.clone(), m.clone());
+    Kit {
+        skill,
+        talents: vec![Rc::new(move |bt: &mut Battle, unit: UId| {
+            // T1: an enemy knocked out on her own attack range
+            { let m = mt.clone();
+              bt.on("death", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                let e = match c.unit { Some(e) => e, None => return };
+                if b2.units[e].side != Side::Enemy || c.reason.as_deref() != Some("killed") || !up(b2, unit) { return; }
+                let keys = own_range(b2, unit);
+                if !body_in_range(b2, e, &keys) { return; }
+                let hint = (crate::jsmath::round(b2.units[e].y) as i32, crate::jsmath::round(b2.units[e].x) as i32);
+                r_queue(&m, b2, unit, RJob { kind: RKind::Summon, hint: Some(hint), avoid: None });
+              }), 0.0, Owner::Unit(unit), false); }
+            // 卡尔顿 knocked out: S1 stack, rebirth, crash, S3's extra summon
+            { let m = mt.clone();
+              bt.on("death", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                let g = match c.unit { Some(g) => g, None => return };
+                if !m.has_ghost(g) || c.reason.as_deref() != Some("killed") || !up(b2, unit) { return; }
+                if b2.units[unit].skill.as_ref().map(|s| s.id == S1).unwrap_or(false) { let mut st = m.st.borrow_mut(); st.s1 = crate::jsmath::min(m.s1_max, st.s1 + 1.0); }
+                let tile = (b2.units[g].tile_r, b2.units[g].tile_c);
+                let p = if d_is_morphs(b2, c.killer) { m.rebirth_by_her } else { m.rebirth_p };
+                if p >= 1.0 || (p > 0.0 && b2.rng.chance(p)) { r_queue(&m, b2, unit, RJob { kind: RKind::Rebirth, hint: Some(tile), avoid: None }); }
+                r_crash(&m, b2, unit, g);
+                if d_s_on(b2, unit, S3) {
+                    let extra = m.s3_spawn_prob;
+                    if extra >= 1.0 || (extra > 0.0 && b2.rng.chance(extra)) { r_queue(&m, b2, unit, RJob { kind: RKind::Extra, hint: None, avoid: Some(tile_key(tile.0, tile.1)) }); }
+                }
+              }), 0.0, Owner::Unit(unit), false); }
+            // summons leave with her
+            { let m = mt.clone();
+              bt.on("death", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                if c.unit != Some(unit) { return; }
+                m.st.borrow_mut().queue.clear();
+                for g in m.ghosts_up(b2) { b2.retreat(g, "expired", true, false); }
+              }), 0.0, Owner::Unit(unit), false); }
+        })],
+        install: Some(Rc::new(move |bt: &mut Battle, unit: UId| {
+            let m = mi.clone();
+            let sid = bt.units[unit].skill.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+            if sid == S1 || sid == S3 { set_hit_sleep(bt, unit, true); }
+            let blocked_keys = { let m = m.clone(); Rc::new(move |b2: &Battle| -> Vec<i32> {
+                if !up(b2, unit) { return vec![]; }
+                let mut keys: Vec<i32> = vec![];
+                for g in m.ghosts_up(b2) {
+                    for &e in &b2.units[g].blocking {
+                        let x = &b2.units[e];
+                        if x.alive && x.blocked_by == Some(g) { keys.push(tile_key(crate::jsmath::round(x.y) as i32, crate::jsmath::round(x.x) as i32)); }
+                    }
+                }
+                keys.sort(); keys.dedup();
+                keys
+            }) };
+            if sid == S1 || sid == S2 {
+                let bk = blocked_keys.clone();
+                bt.skill_add_trigger_range(unit, Rc::new(move |b2: &mut Battle, x: UId| {
+                    let rule = b2.units[x].profile.as_ref().map(|p| p.rule()).unwrap_or_default();
+                    vec![TrigEntry::Prof(bk(b2), rule)]
+                }), true);
+            }
+            bt.on("tick", Rc::new(move |b2: &mut Battle, _c: &mut Ctx| {
+                if !up(b2, unit) { return; }
+                let uniq = blocked_keys(b2);
+                let cur: Vec<i32> = b2.units[unit].mem.get("_extraRangeKeys").and_then(|x| x.as_array()).map(|a| a.iter().map(|k| k.as_i64().unwrap() as i32).collect()).unwrap_or_default();
+                if uniq == cur { return; }
+                b2.set_extra_range(unit, if uniq.is_empty() { None } else { Some(uniq) });
+            }), 0.0, Owner::Unit(unit), false);
+            // SOC-X on an enemy a 卡尔顿 of hers blocks; T2's RES ignore on her later hits
+            { let m = m.clone();
+              bt.on("hit", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                let e = match c.target { Some(e) => e, None => return };
+                if c.source != Some(unit) || b2.units[e].side != Side::Enemy { return; }
+                let d = match c.info.clone() { Some(d) => d, None => return };
+                if m.trait_scale != 1.0 { if let Some(bl) = b2.units[e].blocked_by { if m.has_ghost(bl) { d.borrow_mut().amount *= m.trait_scale; } } }
+                let stacks = m.st.borrow().pen.iter().find(|x| x.0 == e).map(|x| x.1).unwrap_or(0.0);
+                if stacks > 0.0 && m.pen_per > 0.0 { d.borrow_mut().res_ignore_flat += stacks * m.pen_per; }
+              }), 0.0, Owner::Unit(unit), false); }
+            { let m = m.clone();
+              bt.on("damaged", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                let (src, tgt, d) = match (c.source, c.target, c.info.clone()) { (Some(s), Some(t), Some(d)) => (s, t, d), _ => return };
+                if b2.units[tgt].side != Side::Enemy || !(c.amount > 0.0) { return; }
+                let typ = c.typ.as_deref().unwrap_or("").to_string();
+                if typ == "element" || d.borrow().tags.iter().any(|t| t == "hpLoss") { return; }
+                let mine = m.has_ghost(src);
+                if mine && m.pen_max > 0.0 {
+                    let mut st = m.st.borrow_mut();
+                    match st.pen.iter_mut().find(|x| x.0 == tgt) { Some(x) => x.1 = crate::jsmath::min(m.pen_max, x.1 + 1.0), None => st.pen.push((tgt, crate::jsmath::min(m.pen_max, 1.0))) }
+                }
+                if !d_s_on(b2, unit, S2) || (src != unit && !mine) || (typ != "phys" && typ != "arts") { return; }
+                if !(sleep_p > 0.0) || !(sleep_dur > 0.0) || !b2.units[tgt].alive { return; }
+                if sleep_p < 1.0 && !b2.rng.chance(sleep_p) { return; }
+                b2.apply_status(tgt, "sleep", StatusOpts { duration: Some(sleep_dur), source: Some(unit), ..Default::default() });
+              }), 0.0, Owner::Unit(unit), false); }
+            { let m = m.clone();
+              bt.on("statusApplied", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                let t = match c.target { Some(t) => t, None => return };
+                if !d_s_on(b2, unit, S2) || c.status.as_deref() != Some("sleep") || b2.units[t].side != Side::Enemy { return; }
+                let left = b2.units[t].find_buff("sleep").map(|x| x.borrow().time_left).unwrap_or(c.duration);
+                r_sync_night(&m, b2, unit, t, left, c.entered);
+              }), 0.0, Owner::Unit(unit), false); }
+            // S2: 噩梦 first, then the engine order, cut to attack@max_target
+            bt.on("beforeAttack", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                if c.attacker != Some(unit) || !d_s_on(b2, unit, S2) { return; }
+                let (mut night, rest): (Vec<UId>, Vec<UId>) = c.targets.iter().copied().partition(|&t| d_night_of(b2, t).is_some());
+                night.extend(rest); night.truncate(s2_max);
+                c.targets = night;
+            }), -100.0, Owner::Unit(unit), false);
+            // S3: share of the phys / arts HP she would lose moves to her lowest-HP 卡尔顿
+            if share > 0.0 {
+                bt.on("hpDamage", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                    if c.target != Some(unit) || !d_s_on(b2, unit, S3) || !(c.amount > 0.0) { return; }
+                    let dmg = match c.info.clone() { Some(d) => d, None => return };
+                    { let x = dmg.borrow(); if (x.typ != "phys" && x.typ != "arts") || x.tags.iter().any(|t| t == "morphs:transfer") { return; } }
+                    let g = match d_lowest(b2, &m.ghosts_up(b2)) { Some(g) => g, None => return };
+                    let (source, credit) = (c.source, c.credit);
+                    crate::sim::attack::reserve_transfer(c, share, "morphs:transfer", Rc::new(move |b4: &mut Battle, amount: f64, tags: &[Name]| {
+                        let dealt = if ghost_scale > 0.0 { amount * (ghost_scale / share) } else { amount };
+                        let mut tg = tags.to_vec(); tg.push("morphs:transfer".into());
+                        d_hp_lose(b4, source, credit, g, dealt, &dmg, tg);
+                    }));
+                }), -2000.0, Owner::Unit(unit), false);
             }
         })),
         trait_: None,

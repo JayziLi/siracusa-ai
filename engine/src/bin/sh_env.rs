@@ -237,7 +237,7 @@ fn main() {
         real_tb: real && ["linear", "inverse"].contains(&std::env::var("ECON_REAL_TB_MODE").unwrap_or_default().trim().to_lowercase().as_str()), pick: if real && stronghold_rs::teach::GenCfg::from_env().is_none() { stronghold_rs::teach::PickCfg::from_env() } else { None },
         gen: if real { stronghold_rs::teach::GenCfg::from_env() } else { None },
         l14: real && std::env::var("ECON_LINEUP14").map(|v| v == "1").unwrap_or(false),
-        diy: std::env::var("ECON_DIY").map(|v| v == "1").unwrap_or(false), band, play: None, front: stronghold_rs::front::Front::from_env(), no_bring: stronghold_rs::diy::empty_bring() };
+        diy: std::env::var("ECON_DIY").map(|v| v == "1").unwrap_or(false), band, play: None, front: stronghold_rs::front::Front::from_env(), bring: stronghold_rs::diy::bring() };
     // ECON_DIY=1 (env_full.mjs 7e41bc2): the net needs the 选择自编 type row (rl/widen_diy.py)
     if cfg.diy && !stronghold_rs::econ::attn::AttnNet::is_attn(&net) {
         let spec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}.json", net)).unwrap_or_default()).unwrap_or(serde_json::Value::Null);

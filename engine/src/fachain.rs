@@ -69,7 +69,7 @@ pub fn cfg_for(greedy: bool) -> Result<Cfg, String> {
         real_tb: ["linear", "inverse"].contains(&std::env::var("ECON_REAL_TB_MODE").unwrap_or_default().trim().to_lowercase().as_str()),
         pick: None, gen: Some(gen), l14: std::env::var("ECON_LINEUP14").map(|v| v == "1").unwrap_or(false),
         diy: std::env::var("ECON_DIY").map(|v| v == "1").unwrap_or(false),
-        band: std::env::var("ECON_BAND").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| crate::env::DEFAULT_BAND.to_string()), play: None, front: None, no_bring: crate::diy::empty_bring() })
+        band: std::env::var("ECON_BAND").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| crate::env::DEFAULT_BAND.to_string()), play: None, front: None, bring: crate::diy::bring() })
 }
 
 pub fn board_plan(g: &Game) -> Plan { g.board.v.iter().map(|(k, p)| (p.uid, *k, p.dir.unwrap_or(Dir::Right))).collect() }

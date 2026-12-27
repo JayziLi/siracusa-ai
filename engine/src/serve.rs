@@ -149,7 +149,7 @@ impl Server {
         } else { None };
         let diy = play.is_some() || req["diy"].as_bool().unwrap_or(false);
         let cfg = Arc::new(if let Some(p) = play { Cfg { teach: Some(tc), play: Some(p.clone()), ..crate::ops15env::cfg(p.temp.is_none()) } } else { Cfg { greedy: req["greedy"].as_bool().unwrap_or(false), phi: req["phi"].as_f64().unwrap_or(0.5), no_hunt: true, hard_ban,
-            salt: req["salt"].as_f64().unwrap_or(0.0), trace: false, teach: Some(tc), teach_battles: false, real, real_scale: 10.0, real_tb: false, pick: None, gen, l14: false, diy, band: crate::env::DEFAULT_BAND.to_string(), play: None, front: crate::front::Front::from_env(), no_bring: crate::diy::empty_bring() } });
+            salt: req["salt"].as_f64().unwrap_or(0.0), trace: false, teach: Some(tc), teach_battles: false, real, real_scale: 10.0, real_tb: false, pick: None, gen, l14: false, diy, band: crate::env::DEFAULT_BAND.to_string(), play: None, front: crate::front::Front::from_env(), bring: crate::diy::bring() } });
         let sh = self.shared(&net);
         if diy && sh.diy.is_none() { return err("states", "diy: start the server with ECON_DIY=1 (and its 自选 data)".into()); }
         let mut got: Vec<Captured> = vec![];

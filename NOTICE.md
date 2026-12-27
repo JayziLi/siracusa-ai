@@ -16,9 +16,10 @@
 ## 来源和改动
 
 - **AlphaArk**（https://github.com/Archettto/alpha-ark，作者 Archettto）
-  - `engine/` 改自它的 `engine/`，提交 `393a6ca`，GPL-3.0-or-later。主要改动：加入铃兰开局和她的主动技能，规则对齐复刻版 v0.4.2，加入铃兰身前站位和不带自选的开关，新增常驻服务 `ops15_env` 和显卡推理，并做了提速。
+  - `engine/` 改自它的 `engine/`，提交 `393a6ca`，GPL-3.0-or-later。主要改动：加入铃兰开局和她的主动技能，规则对齐复刻版 v0.4.2，加入铃兰身前站位和不带自选的开关，新增常驻服务 `ops15_env` 和显卡推理，并做了提速；加入变形者集群开局、指定自选干员的开关和复刻版 v0.4.2 的莫菲丝。
   - `model/siracusa-v23.*` 由它的 econ-v0.3.0 微调而来，加入了铃兰技能的选择网络，CC BY-NC 4.0。
-  - `model/placement/` 里的三份摆位权重由它的 placement-v0.1.0 微调而来，CC BY-NC 4.0。`.pt` 和 `.genrs` 是同一份权重的两种格式。
+  - `model/victoria-v1.*` 同样由它的 econ-v0.3.0 微调而来，CC BY-NC 4.0。
+  - `model/placement/` 里的四份摆位权重由它的 placement-v0.1.0 微调而来，CC BY-NC 4.0。`.pt` 和 `.genrs` 是同一份权重的两种格式。
   - `live/` 运行时直接调用它的代码和 placement-scorer-v0.1.0，由 `live/setup_live.py` 下载，没有改动。
 - **Stronghold-Protocol**（https://github.com/sganggs/Stronghold-Protocol，GPL-3.0-or-later）：规则、数据格式和战斗模拟的来源，版本 v0.4.2，提交 `41776f6`。`live/v042.patch` 是我们对它的改动，同为 GPL-3.0-or-later。
 - **serde_json** 1.0.154：只把 `preserve_order` 用的哈希换成了 `src/keyhash.rs`，测试和开发依赖没有带上。

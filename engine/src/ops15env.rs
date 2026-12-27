@@ -24,16 +24,18 @@ fn flag(k: &str) -> bool { std::env::var(k).map(|v| v == "1").unwrap_or(false) }
 /// the seat's configuration from the process environment (prepare.py env()): real battles to the end of the match, the bring
 /// decided by the policy, the placement generator
 pub fn cfg(greedy: bool) -> Cfg {
-    for (k, want) in [("ECON_MODE", "mode_single_20"), ("ECON_SCORE", "score7.mjs"), ("ECON_BAND", "band_gain"), ("ECON_REAL", "1"), ("ECON_DIY", "1")] {
+    for (k, want) in [("ECON_MODE", "mode_single_20"), ("ECON_SCORE", "score7.mjs"), ("ECON_REAL", "1"), ("ECON_DIY", "1")] {
         let v = std::env::var(k).unwrap_or_default();
         if v != want && !(v.is_empty() && matches!(k, "ECON_MODE" | "ECON_SCORE")) { panic!("{}={:?}: the OPS15 environment needs {}", k, v, want); }
     }
+    let band = std::env::var("ECON_BAND").unwrap_or_default();
+    if !crate::env::ours(&band) { panic!("ECON_BAND={:?}: the OPS15 environment needs band_gain or band_damaztic", band); }
     let gen = crate::teach::GenCfg::from_env();
     assert!(gen.is_some(), "the OPS15 environment needs a placement generator (ECON_GEN_RS or ECON_GEN)");
     Cfg { greedy, phi: num("ECON_PHI", 0.5), no_hunt: std::env::var("ECON_NOHUNT").map(|v| v != "0").unwrap_or(true), hard_ban: num("ECON_HARDBAN", 0.0), salt: num("ECON_SALT", 0.0),
         trace: false, teach: None, teach_battles: false, real: true, real_scale: num("ECON_REAL_SCALE", 10.0),
         real_tb: ["linear", "inverse"].contains(&std::env::var("ECON_REAL_TB_MODE").unwrap_or_default().trim().to_lowercase().as_str()), pick: None, gen,
-        l14: flag("ECON_LINEUP14"), diy: true, band: "band_gain".into(), play: None, front: crate::front::Front::from_env(), no_bring: crate::diy::empty_bring() }
+        l14: flag("ECON_LINEUP14"), diy: true, band, play: None, front: crate::front::Front::from_env(), bring: crate::diy::bring() }
 }
 
 /// one version of the trained weights
@@ -123,7 +125,7 @@ fn tenth(x: f64) -> Value { jn((x * 10.0 + 0.5).floor() / 10.0) }
 /// the reasons of refused actions (roundLog[].declined)
 #[derive(Default)]
 pub struct Log { pub decisions: usize, past: Vec<i64>, rounds: Vec<Value>, cur: Map<String, Value>, acts: i64, fails: i64, gains: Vec<Value>, losses: Vec<Value>, lv: Vec<Value>, leaks: Vec<Value>,
-    round: i64, lp: f64, start_lp: f64, last_layers: f64, pub time: [Option<f64>; 2], pub pool: Option<(f64, f64)>, pub pick_ms: f64 }
+    round: i64, lp: f64, start_lp: f64, last_layers: f64, pub time: [Option<f64>; 2], pub pool: Option<(f64, f64)>, pub by: [Option<Vec<Value>>; 2], pub pick_ms: f64 }
 impl Log {
     /// the last fight's line, as the next prep starts (None) or the match is over (its team LP, won, rounds passed)
     fn fight(&mut self, g: &Game, over: Option<(Option<f64>, bool, i64)>) {
@@ -227,6 +229,8 @@ impl Log {
             "bossShare": self.pool.filter(|p| p.1 > 0.0).map(|p| jn(1.0 - p.0.max(0.0) / p.1)),
             "leaks12": self.leaks, "roundLog": self.rounds, "decisions": self.decisions,
         });
+        // the leader's damage per piece, Final Assault and Hidden Core (teach.rs FinalOut.by); the v042 chain has no such field
+        z["leaderBy"] = json!(self.by);
         if !self.past.is_empty() { z["unitRows"] = json!(self.past); }
         z
     }

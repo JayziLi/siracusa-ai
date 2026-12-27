@@ -112,6 +112,8 @@ pub struct Battle {
     pub rect: Rect,
     pub grid: Grid,
     pub time_limit: f64,
+    /// OPS15_CLIENT: seconds from the landing to the start of the wave's clock (crate::client), 0 = together
+    pub late: f64,
     pub flags: BattleFlags,
     pub routes: Vec<ai::RouteSpec>,
     pub enemy_overrides: Value,
@@ -212,6 +214,8 @@ impl Battle {
         let boss_like = kind == "boss" || kind == "hidden";
         let tl = opts.get("timeLimit").and_then(|x| x.as_f64());
         let time_limit = match tl { Some(t) if t > 0.0 => t, _ => if boss_like { f64::INFINITY } else { 60.0 } };
+        let late = crate::client::late();
+        let time_limit = time_limit + late;
         let fl = opts.get("flags").cloned().unwrap_or(Value::Object(Map::new()));
         let fnum = |k: &str, d: f64| { let v = fl.get(k); match v { Some(Value::Number(n)) if n.as_f64().map(|x| x.is_finite() && x >= 0.0).unwrap_or(false) => n.as_f64().unwrap(), _ => d } };
         let soc = fl.get("startOpCooldown").and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(AUTO_OP_COOLDOWN);
@@ -223,7 +227,7 @@ impl Battle {
         let mut b = Battle {
             data, seed, rng: Rng::new(seed), kind, mode_id: opts.get("modeId").and_then(|x| x.as_str()).map(|s| s.into()),
             round: opts.get("round").and_then(|x| x.as_i64()).unwrap_or(0), field_id: Some(field_id.to_string()), stage, stage_id,
-            rect, grid, time_limit, flags, routes, enemy_overrides: opts.get("enemyOverrides").cloned().unwrap_or(Value::Object(Map::new())),
+            rect, grid, time_limit, late, flags, routes, enemy_overrides: opts.get("enemyOverrides").cloned().unwrap_or(Value::Object(Map::new())),
             dt: TICK, time: 0.0, tick_count: 0, finished: false, reason: None, started: false, start_deploying: false,
             units: vec![], enemies: vec![], ally_units: vec![], hooks: Default::default(), enemy_ab: vec![], emit_depth: 0, to_release: vec![], path_tiles: None, path_routes_used: Default::default(), sched: vec![], sched_scratch: Default::default(), enemy_scratch: vec![], scan: 0,
             evq_len: 0, occ: vec![None; (ROWS * COLS) as usize], id_seq: 0, attack_seq: 0, deploy_seq: 0, spawn_seq: 0, buff_seq: 0,

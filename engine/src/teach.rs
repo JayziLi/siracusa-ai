@@ -124,7 +124,7 @@ fn boss_flag_scale(d: &Data, br: &Value, r: i64) -> Value {
     let base = br["enemyScale"][r.to_string()].clone();
     match real_mul(d, r, "") {
         Some((hp, atk)) => {
-            let mut v = json!({ "hpMul": hp, "atkMul": atk, "speedMul": base.get("speedMul").cloned().unwrap_or(json!(1)) });
+            let mut v = json!({ "hpMul": hp, "atkMul": atk, "speedMul": if crate::client::on() { json!(1) } else { base.get("speedMul").cloned().unwrap_or(json!(1)) } });
             // SH_REAL_FIXES=summonexcl: `byKey` = the multipliers of every key some listed effect excludes (real_mul with that key),
             // so a mid-fight summon takes its own (bosses.rs summon_mods): the official buffs spare 刺胄之弹 / 余音 from 补给线 /
             // 攻坚装备XXXVII / LIX's HP as they spare them on the wave spawns (real_override). Off = the round's list with no exclusion.
@@ -163,7 +163,7 @@ fn enemy_scale(d: &Data, r: i64) -> Map<String, Value> {
     // SH_ENEMY_BUFFS: the real game's buffs (per enemy in real_override); the table's move speed only
     if let Some((hp, atk)) = real_mul(d, r, "") {
         m.insert("hpMul".into(), jn(hp)); m.insert("atkMul".into(), jn(atk));
-        m.insert("speedMul".into(), jn(crate::jsmath::max(0.01, n("speed"))));
+        m.insert("speedMul".into(), jn(if crate::client::on() { 1.0 } else { crate::jsmath::max(0.01, n("speed")) }));
         return m;
     }
     // SH_ENEMY_BLEND: t of the way toward the other mode's multipliers on the normal rounds
@@ -967,7 +967,7 @@ impl Teacher {
         e
     }
     fn eval_normal_run(&mut self, g: &mut Game, sim: &SimCtx, wave: &WaveJs, plan: &Plan, seeds: &[u32]) -> Eval {
-        let cap = ((if wave.time_limit != 0.0 && !wave.time_limit.is_nan() { wave.time_limit } else { 60.0 } + 5.0) * 30.0).ceil() as usize;
+        let cap = ((if wave.time_limit != 0.0 && !wave.time_limit.is_nan() { wave.time_limit } else { 60.0 } + 5.0 + crate::client::late()) * 30.0).ceil() as usize;
         let lp_cap = g.d.config.get("lpCapPerRound").filter(|x| !x.is_null()).and_then(|x| x.as_f64()).unwrap_or(10.0);
         let mut res = vec![];
         for &s in seeds {
@@ -1282,6 +1282,9 @@ impl Nan0 for f64 { fn nan0(self) -> f64 { if self.is_nan() { 0.0 } else { self 
 pub struct FinalOut { pub victory: bool, pub pp: Value, pub reason: Option<String>, pub ticks: usize, pub spec: Value,
     /// the field's battle seed and the leader-pool damage per unit [name, dealt, hits, most hits at one time] (SH_FASTBOSS)
     pub bseed: u32, pub tally: Vec<Value>,
+    /// the same damage per piece of the seat, a summon's with its owner's: [chess id, dealt, member of the seat's main covenant (its own
+    /// or by an item), items worn] (the OPS15 record's leaderBy, D91)
+    pub by: Vec<Value>,
     /// the field's countdown (levelTime[round], else overtimeAfterReal) and combatTimeScale (the time bonus)
     pub lt: f64, pub scale: f64,
     /// the leader pool at the field's end: (hp, maxHp) (env_full ECON_REAL: the share of the pool depleted)
@@ -1372,7 +1375,14 @@ pub fn run_final(g: &mut Game, sim: &SimCtx, hidden: bool, team_lp: &mut f64) ->
     if let Some(l) = lc { let ph = pool_hp(&b); crate::layercap::live_fight(&mut b, &l, steps, g, if hidden { "hidden" } else { "final" }, &pp, &json!({ "victory": ph <= 0.0, "share": jn(if pool.1 > 0.0 { 1.0 - ph / pool.1 } else { 0.0 }) })); }
     let mut tl = b.leader_tally.clone(); tl.sort_by(|a, c| c.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let tally: Vec<Value> = tl.iter().map(|x| json!([b.units[x.0].name.clone(), jn(x.1.round()), x.2, x.5])).collect();
-    FinalOut { victory: pool_hp(&b) <= 0.0, pp, reason: b.reason.clone(), ticks: steps, spec, pool, lt: start_real, scale, bseed: seed, tally }
+    let mut own: Vec<(crate::sim::unit::UId, f64)> = vec![];
+    for x in &tl {
+        let mut u = x.0;
+        while let Some(o) = b.units[u].owner_unit { if o == u { break; } u = o; }
+        match own.iter_mut().find(|y| y.0 == u) { Some(y) => y.1 += x.1, None => own.push((u, x.1)) }
+    }
+    let by = own.iter().map(|x| json!([b.units[x.0].def_id, jn(x.1.round()), crate::sim::content::bonds::is_member(&b, x.0, crate::gain::main_bond()) as u8, b.units[x.0].items.len()])).collect();
+    FinalOut { victory: pool_hp(&b) <= 0.0, pp, reason: b.reason.clone(), ticks: steps, spec, pool, lt: start_real, scale, bseed: seed, tally, by }
 }
 
 /// _finishFinal for the solo bot seat (after its field): stats, the boss bounties, onBattleResult, the team LP share;

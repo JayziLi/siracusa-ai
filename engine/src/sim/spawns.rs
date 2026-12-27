@@ -15,10 +15,12 @@ impl Battle {
         let key = s.get("enemyKey").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let def = self.data.get_enemy(&key);
         let ostr = |k: &str| s.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+        // what the stage schedules waits for the wave's clock (crate::client); a spawn that the fight itself makes does not
+        let at = { let t = crate::jsmath::max(0.0, fin(s.get("time"), 0.0)); if precount { t + self.late } else { t } };
         for i in 0..count {
             self.spawn_seq += 1;
             let mut p = Pending {
-                time: crate::jsmath::max(0.0, fin(s.get("time"), 0.0)) + i as f64 * interval, enemy_key: key.clone(),
+                time: at + i as f64 * interval, enemy_key: key.clone(),
                 route_index: s.get("routeIndex").and_then(|x| x.as_i64()).unwrap_or(0), route: s.get("route").cloned().unwrap_or(Value::Null),
                 mods: s.get("mods").cloned().unwrap_or(Value::Null), source_player_id: ostr("sourcePlayerId"), bounty: s.get("bounty").cloned().unwrap_or(Value::Null),
                 tag: ostr("tag"), owner_player_id: ostr("ownerPlayerId"), pos: pos_of(s.get("pos")), seq: self.spawn_seq,

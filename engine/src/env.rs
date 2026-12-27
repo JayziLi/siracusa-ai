@@ -59,11 +59,13 @@ pub struct Cfg { pub greedy: bool, pub phi: f64, pub no_hunt: bool, pub hard_ban
     pub play: Option<std::sync::Arc<crate::ops15env::Play>>,
     /// OPS15_FRONT: the generator's layout changed for 铃兰's trait (crate::front)
     pub front: Option<crate::front::Front>,
-    /// OPS15_DIY=none: the seat brings no 自选 (crate::diy::empty_bring)
-    pub no_bring: bool }
+    /// OPS15_DIY: the 自选 that the seat brings (crate::diy::bring)
+    pub bring: crate::diy::Bring }
 
 /// the strategies (bands) whose effects are ported (command, opening strategy, the band's own rules)
-pub const PORTED_BANDS: [&str; 2] = ["band_bonus","band_gain"];
+pub const PORTED_BANDS: [&str; 3] = ["band_bonus","band_gain","band_damaztic"];
+/// the strategies played as the OPS15 seat (its plan, cards, action list and record): 铃兰, and 变形者集群, which has no command to use
+pub fn ours(band: &str) -> bool { matches!(band, "band_gain" | "band_damaztic") }
 /// env_full.mjs ECON_BAND default
 pub const DEFAULT_BAND: &str = "band_gain";
 
@@ -263,7 +265,7 @@ pub fn run_game_cap<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, replay: Option<&Re
     // SH_ENEMY_BLEND: the game's enemy-strength position t (teach::enemy_scale), on this thread until the game ends
     let _blend = crate::teach::BlendGuard::new(seed);
     let mut g = Game::new(d, seed);
-    if cfg.band == "band_gain" { g.seat_open(crate::gain::main_bond()); }
+    if ours(&cfg.band) { g.seat_open(crate::gain::main_bond()); }
     crate::difftrace::open(&g);
     let mut run = cfg.play.clone().map(|p| crate::ops15env::Run::new(p, seed));
     let mut tr: Vec<String> = vec![];
@@ -463,9 +465,20 @@ pub fn run_game_cap<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, replay: Option<&Re
         let tab = sh.diy.expect("ECON_DIY=1 without the 自选 table");
         let mut bst = crate::diy::BringSt { tier: 5, picks: vec![], used_owned: vec![], off: g.diy_off(), tab };
         let mut nsteps: Vec<usize> = vec![];
-        if cfg.no_bring {
+        if cfg.bring == crate::diy::Bring::None {
             // the empty list: no roster, no stock, no view, nothing for a policy to decide
-        } else if cfg.band=="band_gain" {
+        } else if let crate::diy::Bring::Only(who, tier) = &cfg.bring {
+            bst.tier = *tier;
+            let ti = tab.tier_ix(*tier).unwrap();
+            let t = &tab.tiers[ti];
+            assert!(t.cap > 0 && t.cands.iter().filter(|c| &c.char_id == who).count() == 1, "OPS15_DIY: {} is not once in tier {} of the 自选 table", who, tier);
+            let ci = g.diy_candidates(&sh.tabs, &bst).iter().find_map(|x| match x.act { Act::Diy(_, ci) if &t.cands[ci].char_id == who => Some(ci), _ => None });
+            if let Some(ci) = ci {
+                let base = t.slots[0];
+                bst.picks.push(crate::diy::DiyPick { base, golden: d.ch_raw(base).golden.unwrap(), tier: *tier, ti, ci, si: 0 });
+                if !t.cands[ci].proto { bst.used_owned.push(who.clone()); }
+            }
+        } else if ours(&cfg.band) {
             // v042 Match._diyChoice -> PlayerDiy.synthesizeBotRoster, not a network decision.
             for tier in crate::diy::DIY_TIERS {
                 bst.tier=tier;
@@ -577,7 +590,7 @@ pub fn run_game_cap<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, replay: Option<&Re
                     let ctx = g.cctx(&sh.tabs);
                     let kill = |gg: &mut Game, k: &Value| gg.bounty_kill_chance(k);
                     let cands = g.enumerate_cards(&sh.tabs, &cards, &available, &kill);
-                    let pick = if cfg.band=="band_gain" { g.legacy_card(&cards, &available) } else if cands.is_empty() { available[0] } else {
+                    let pick = if ours(&cfg.band) { g.legacy_card(&cards, &available) } else if cands.is_empty() { available[0] } else {
                         if cfg.trace { tr.push(json!({"ev": "cards", "r": r, "cards": cards.iter().map(|c| c.to_string()).collect::<Vec<_>>(), "available": available}).to_string()); }
                         let a = decide(&mut g, sh, cfg, &ctx, "card", &cands, &mut ec, &st, last_score.as_ref(), bans_on, diy_obs, None, obs_dim, &mut fwd, &mut rs, &mut steps, phi, &mut tr, &mut dec_n, replay, run.as_mut());
                         match cands[a].act { Act::Card(i) => i, _ => available[0] }
@@ -632,7 +645,7 @@ pub fn run_game_cap<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, replay: Option<&Re
             let tp = crate::tprof::start();
             let ctx = g.cctx(&sh.tabs);
             let mut cands = if phase == "offer" { g.enumerate_offer(&sh.tabs, &ctx) } else { g.enumerate_econ(&sh.tabs, &sh.gains, &ctx, &EnumExtra { froze, fielded: &fielded, benched: &benched, linked: &linked }) };
-            if cfg.band=="band_gain" {
+            if ours(&cfg.band) {
                 cands.retain(|c|crate::ops15::valid(&g,c));
                 if phase=="offer" && cands.is_empty() { cands.push(crate::econ::cands::skip_offer()); }
                 if !rejected.is_empty() { cands.retain(|c| !rejected.contains(&c.act)); }
@@ -795,7 +808,7 @@ pub fn run_game_cap<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, replay: Option<&Re
         if cfg.teach.is_none() && !real && r >= d.boss_round() { break; }
         // Match upeval_ai: ready board and bonds are captured before prep-end triggers.
         let tp = crate::tprof::start();
-        let ready_snapshot = if detail_on() && real && cfg.band=="band_gain" {
+        let ready_snapshot = if detail_on() && real && ours(&cfg.band) {
             let mut v=round_detail(&g,r,vec![]);
             v["active"]=json!(g.bonds.iter().enumerate().filter_map(|(i,b)|b.as_ref().filter(|s|s.active).map(|_|g.d.bond(i as _).id.as_str())).collect::<Vec<_>>());
             v["funds"]=json!(ops15_end_funds);
@@ -844,7 +857,7 @@ pub fn run_game_cap<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, replay: Option<&Re
             let tp = crate::tprof::start();
             crate::layercap::live_arm();
             let out = crate::teach::run_final(&mut g, sim, hidden, &mut team_lp);
-            if let Some(u) = run.as_mut() { u.log.time[hidden as usize] = Some(out.ticks as f64 * crate::sim::TICK); u.log.pool = Some(out.pool); }
+            if let Some(u) = run.as_mut() { u.log.time[hidden as usize] = Some(out.ticks as f64 * crate::sim::TICK); u.log.pool = Some(out.pool); u.log.by[hidden as usize] = Some(out.by.clone()); }
             crate::tprof::stop(tp, crate::tprof::FINAL); crate::tprof::battle(crate::tprof::FINAL, out.ticks);
             if cfg.teach_battles { if let Some(t) = teacher.as_mut() { t.battles.push(crate::teach::TeachBattle { r, kind: if hidden { "liveHidden" } else { "liveBoss" }, seed: out.spec["seed"].as_u64().unwrap() as u32, spec: out.spec.clone(), ticks: out.ticks, reason: out.reason.clone(), per_player: out.pp.clone() }); } }
             if real {
@@ -1060,7 +1073,7 @@ fn decide(g: &mut Game, sh: &Shared, cfg: &Cfg, ctx: &crate::econ::cands::Ctx, p
         };
         let mut logits = logits;
         let raw = if play.is_some() || crate::difftrace::scored() { logits.clone() } else { vec![] };
-        if cfg.band=="band_gain" { crate::ops15::prior(g,cands,&mut logits,play.as_ref().map(|p| &*p.prior)); }
+        if ours(&cfg.band) { crate::ops15::prior(g,cands,&mut logits,play.as_ref().map(|p| &*p.prior)); }
         if let Some((bid, bias)) = core_bias(g).filter(|_| play.is_none()) {
             for (k, c) in cands.iter().enumerate() {
                 let (cid, w): (Option<u16>, f32) = match c.act {

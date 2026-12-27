@@ -57,7 +57,7 @@ impl Battle {
         let dt = self.dt;
         if self.phase_ok() { self.run_scheduled(); }
         if self.phase_ok() { self.process_spawns(); }
-        if self.phase_ok() { for p in self.players.iter_mut() { p.dp = crate::jsmath::min(self.flags.dp_max, p.dp + self.flags.dp_per_sec * dt); } }
+        if self.phase_ok() && self.time >= self.late - 1e-9 { for p in self.players.iter_mut() { p.dp = crate::jsmath::min(self.flags.dp_max, p.dp + self.flags.dp_per_sec * dt); } }
         if self.phase_ok() { self.tick_buffs(dt); }
         if self.phase_ok() { super::ai::note_attack_commit(self, dt); }
         if self.phase_ok() {

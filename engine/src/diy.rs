@@ -38,11 +38,34 @@ pub fn tier_on(tier: i64) -> bool {
         .as_ref().map(|v| v.contains(&tier)).unwrap_or(true)
 }
 
-/// OPS15_DIY=none: the seat confirms 选择自编 with an empty list (v042 phases.js confirmDiyBring: "An empty list is 禁用自选"), so no
+/// What the seat brings (OPS15_DIY). `Bot`: what v042 gives a bot. `None`: an empty list. `Only`: this operator of the table in the first
+/// slot of this tier, and nothing else; nothing at all in a match whose bans leave it out. An owned operator can be brought once, so one tier.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bring { Bot, None, Only(String, i64) }
+impl Bring {
+    pub fn parse(v: &str) -> Option<Bring> {
+        match v.trim() {
+            "" => Some(Bring::Bot), "none" => Some(Bring::None),
+            v => { let (c, t) = v.split_once(':')?; let t = t.parse().ok().filter(|t| DIY_TIERS.contains(t))?; c.starts_with("char_").then(|| Bring::Only(c.into(), t)) }
+        }
+    }
+}
+/// OPS15_DIY=<char id>:<5 or 6> is `Only`. OPS15_DIY=none: the seat confirms 选择自编 with an empty list (v042 phases.js confirmDiyBring: "An empty list is 禁用自选"), so no
 /// 自选 piece is in its shop, its rewards or its grants; everybody's pool and all other rules stay. Unset: what v042 gives a bot
 /// (synthesizeBotRoster), as before. Read once per start of the engine (crate::env::Cfg), not once per process.
-pub fn empty_bring() -> bool {
-    match std::env::var("OPS15_DIY").unwrap_or_default().trim() { "" => false, "none" => true, v => panic!("OPS15_DIY={:?}: none, or leave it out", v) }
+pub fn bring() -> Bring {
+    let v = std::env::var("OPS15_DIY").unwrap_or_default();
+    Bring::parse(&v).unwrap_or_else(|| panic!("OPS15_DIY={:?}: none, <char id>:<5 or 6>, or leave it out", v))
+}
+#[cfg(test)]
+mod bring_tests {
+    use super::*;
+    #[test] fn setting() {
+        assert_eq!(Bring::parse(""), Some(Bring::Bot));
+        assert_eq!(Bring::parse("none"), Some(Bring::None));
+        assert_eq!(Bring::parse("char_4152_morphs:5"), Some(Bring::Only("char_4152_morphs".into(), 5)));
+        for x in ["morphs:5", "char_4152_morphs", "char_4152_morphs:4", "char_4152_morphs:"] { assert_eq!(Bring::parse(x), None, "{x}"); }
+    }
 }
 
 /// cands.mjs diyHashY: hashY stepping over the STOP bucket

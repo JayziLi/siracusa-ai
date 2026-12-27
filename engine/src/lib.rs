@@ -17,6 +17,7 @@ pub mod bonds;
 pub mod board;
 pub mod effects;
 pub mod front;
+pub mod client;
 pub mod command;
 pub mod seat;
 pub mod choices;

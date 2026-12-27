@@ -65,7 +65,10 @@ pub fn prior(g:&Game,cands:&[Cand],scores:&mut [f32],with:Option<&Prior>) {
     if p.len()==1 {
         for (cand,score) in cands.iter().zip(scores) {
             let Some((a,id,_))=about(&cand.act) else {continue};
-            if bonds(d.base_chess(id)).contains(&sir) {add(score,match a {1=>-1.,11=>0.5,12=>0.,_=>1.}*p[0]);}
+            // OPS15_PRIOR_ON=diy (tests of the 自选 pieces, vic/compare.py --on diy): the brought operators in the covenant's place
+            static DIY:OnceLock<bool>=OnceLock::new();
+            let on=if *DIY.get_or_init(||std::env::var("OPS15_PRIOR_ON").is_ok_and(|v|v=="diy")) {d.chess[id as usize].is_diy} else {bonds(d.base_chess(id)).contains(&sir)};
+            if on {add(score,match a {1=>-1.,11=>0.5,12=>0.,_=>1.}*p[0]);}
         }
         return;
     }

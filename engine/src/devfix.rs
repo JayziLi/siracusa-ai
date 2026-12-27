@@ -29,7 +29,7 @@ const NAMES: &[&str] = &["child", "thorns", "turbo", "comm", "brass", "silence",
 /// - off: the rest of child (regulation.js:645, 710, 730, 1317 keep countInTotal false), turbo, comm, brass, silence, kada,
 ///   captain and matrix (the released data files already carry both), precision, rampage, ursus, punish, tumor, direct,
 ///   spawner, bountyfoes, bossbounty, botr111, garrison, mostbond, frozen, undying
-/// - neither: mephis (0.4.2's op-morphs.js is a third version of the kit)
+/// - neither: mephis (0.4.2's op-morphs.js is a third version of the kit: morphs.rs morphs_r042, under r042)
 const V042: u32 = THORNS | HARUKA | SELFBIND | MIRROR | JIEYUN | RATTLE | R042;
 
 /// `child`: death-rattle / summoned walking children count for leaks and kills by their own enemy record (upstream #1035
